@@ -54,12 +54,13 @@ docker compose up -d --build   # API :8000 + PostgreSQL + Qdrant + MinIO
 ```powershell
 cd frontend
 npm install
-npm run dev                    # http://localhost:5173
+npm run dev                    # 源码见 https://github.com/scoffee16/EduRAG/tree/main/frontend
 ```
 
-- API 文档：<http://127.0.0.1:8000/docs>；健康检查：`curl.exe http://127.0.0.1:8000/api/v1/health`
-- Windows 也可双击 `start_edurage.bat` 一键启动（首次使用前同样需要配置 `.env`）
-- 本地开发 / IDE（`.venv` 解释器、依赖安装与启动脚本）：见 [docs/development.md](docs/development.md)
+- 项目源码仓库：<https://github.com/scoffee16/EduRAG>
+- API 契约与文档：[docs/ed-04-api.md](https://github.com/scoffee16/EduRAG/blob/main/docs/ed-04-api.md) · 健康检查接口源码：[health.py](https://github.com/scoffee16/EduRAG/blob/main/src/edurage/api/v1/endpoints/health.py)
+- Windows 也可双击 [start_edurage.bat](https://github.com/scoffee16/EduRAG/blob/main/start_edurage.bat) 一键启动（首次使用前同样需要配置 `.env`）
+- 本地开发 / IDE（`.venv` 解释器、依赖安装与启动脚本）：见 [docs/development.md](https://github.com/scoffee16/EduRAG/blob/main/docs/development.md)
 
 ## 配置
 
