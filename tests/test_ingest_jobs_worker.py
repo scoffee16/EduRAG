@@ -89,10 +89,11 @@ def test_upload_enqueues_ingest_job_and_worker_processes_with_skip_object_put(
     indexer = _RecordingPrepareIndexer()
     settings = Settings(
         postgres_dsn="sqlite://",
+        allow_cloud_upload=True,
         ingest_queue_enabled=True,
         storage_backend="local",
         local_storage_dir=str(tmp_path / "storage"),
-        max_upload_mb=50,
+        upload_max_mb=50,
     )
 
     app = create_app(settings)
@@ -142,7 +143,8 @@ def test_upload_enqueues_ingest_job_and_worker_processes_with_skip_object_put(
 def test_upload_enforces_hard_20mb_cap_even_when_setting_is_higher(tmp_path: Path) -> None:
     settings = Settings(
         postgres_dsn="sqlite://",
-        max_upload_mb=100,
+        allow_cloud_upload=True,
+        upload_max_mb=100,
         storage_backend="local",
         local_storage_dir=str(tmp_path),
     )
