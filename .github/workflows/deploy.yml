@@ -244,6 +244,7 @@ jobs:
           VPS_PORT: ${{ secrets.VPS_PORT }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_ACTOR: ${{ github.actor }}
+          GHCR_IMAGE: ${{ steps.meta.outputs.image }}
         run: |
           set -euo pipefail
           port="${VPS_PORT:-22}"
@@ -254,8 +255,10 @@ jobs:
           remote_cmd=$(cat <<EOF
           set -euo pipefail
           docker login ghcr.io -u "${GHCR_ACTOR}" --password-stdin
+          docker pull "${GHCR_IMAGE}:prod"
+          docker tag "${GHCR_IMAGE}:prod" edurag-api:prod
+          export EDURAGE_API_IMAGE="${GHCR_IMAGE}:prod"
           cd /opt/apps/edurag
-          docker compose --env-file .env.prod -f docker-compose.vps.yml pull api worker
           docker compose --env-file .env.prod -f docker-compose.vps.yml up -d --no-build api worker
           ready=0
           for i in \$(seq 1 30); do
