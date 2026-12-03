@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     embedding_model: str = "text-embedding-v3"
     vector_store: str = "qdrant"
     qdrant_url: str = "http://qdrant:6333"
+    qdrant_api_key: str = ""
     postgres_dsn: str = "postgresql+psycopg://edurage:edurage@postgres:5432/edurage"
     minio_endpoint: str = "minio:9000"
     minio_bucket: str = "edurage-docs"
@@ -68,6 +69,55 @@ class Settings(BaseSettings):
     vlm_figure_min_image_ratio: float = 0.35
     vlm_figure_max_text_chars: int = 600
     vlm_max_images_per_page: int = 2
+
+    # BM25 sparse recall (bm25s + jieba) with bounded per-course LRU cache.
+    bm25_enabled: bool = True
+    bm25_top_k: int = 10
+    bm25_max_cached_courses: int = 16
+
+    # Cloud reranking via DashScope compatible reranks API (qwen3-rerank).
+    rerank_enabled: bool = False
+    rerank_api_key: str = "replace-with-your-dashscope-api-key"
+    rerank_base_url: str = "https://dashscope.aliyuncs.com/compatible-api/v1/reranks"
+    rerank_model: str = "qwen3-rerank"
+    rerank_top_n: int = 10
+    rerank_timeout_s: float = 10.0
+
+    # PostgreSQL-backed query cache and lightweight follow-up query rewriting.
+    query_cache_enabled: bool = True
+    query_rewrite_enabled: bool = True
+    query_rewrite_timeout_s: float = 8.0
+
+    # Storage decoupling (local | oss | minio).
+    storage_backend: str = "minio"
+    local_storage_dir: str = ".data/storage"
+    oss_endpoint: str = "oss-ap-northeast-1.aliyuncs.com"
+    oss_bucket: str = "edurage-docs"
+    oss_access_key_id: str = ""
+    oss_access_key_secret: str = ""
+    oss_region: str = "oss-ap-northeast-1"
+    oss_prefix: str = "edurage/"
+    oss_virtual_host: bool = True
+
+    # Async ingest job queue and OCR page limit.
+    ingest_queue_enabled: bool = False
+    ocr_max_pages: int = 30
+    worker_poll_interval_s: float = 2.0
+    worker_stale_seconds: int = 600
+
+    # Auth, proxy-aware IP rate limiting, and persistent daily budget guardrails.
+    auth_required: bool = False
+    jwt_secret: str = "replace-with-random-jwt-secret"
+    jwt_expire_minutes: int = 720
+    admin_username: str = "admin"
+    admin_password: str = "replace-with-admin-password"
+    auth_login_rate_limit_per_minute: int = 10
+    trust_proxy_headers: bool = False
+    rate_limit_max_ips: int = 10000
+    daily_request_limit: int = 500
+    daily_token_budget: int = 500000
+    cors_origins: str = ""
+    showcase_prompts_json: str = ""
 
 
 @lru_cache

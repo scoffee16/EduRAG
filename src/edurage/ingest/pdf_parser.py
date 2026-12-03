@@ -58,6 +58,7 @@ def parse_pdf(
     ocr_min_text_chars: int = 80,
     ocr_min_image_ratio: float = 0.35,
     ocr_language: str = "chi_sim+eng",
+    ocr_max_pages: int | None = None,
     figure_describer: FigureDescriber | None = None,
     figure_min_image_ratio: float = 0.35,
     figure_max_text_chars: int = 600,
@@ -87,6 +88,8 @@ def parse_pdf(
             if document.page_count == 0:
                 raise ValueError(f"PDF contains zero pages: {pdf_path}")
             pages: list[ParsedPage] = []
+            ocr_pages_used = 0
+            ocr_limit_logged = False
             for page_number, page in enumerate(document, start=1):
                 text = page.get_text("text")
                 if not use_ocr:
@@ -115,21 +118,32 @@ def parse_pdf(
                     min_text_chars=ocr_min_text_chars,
                     min_image_ratio=ocr_min_image_ratio,
                 ):
-                    try:
-                        scale = min(ocr_dpi / 72, 4.0)
-                        pixmap = page.get_pixmap(
-                            matrix=pymupdf.Matrix(scale, scale),
-                            alpha=False,
-                        )
-                        page_used_ocr = True
-                        result = ocr_provider.recognize(
-                            pixmap.tobytes("png"),
-                            page=page_number,
-                            language=ocr_language,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        result = None
-                        ocr_error = f"{type(exc).__name__}: {exc}"
+                    if ocr_max_pages is not None and ocr_max_pages >= 0 and ocr_pages_used >= ocr_max_pages:
+                        ocr_error = f"ocr_page_limit_exceeded (max={ocr_max_pages})"
+                        if not ocr_limit_logged:
+                            logger.warning(
+                                "OCR page limit (%d) reached for %s; skipping OCR on remaining pages",
+                                ocr_max_pages,
+                                pdf_path.name,
+                            )
+                            ocr_limit_logged = True
+                    else:
+                        ocr_pages_used += 1
+                        try:
+                            scale = min(ocr_dpi / 72, 4.0)
+                            pixmap = page.get_pixmap(
+                                matrix=pymupdf.Matrix(scale, scale),
+                                alpha=False,
+                            )
+                            page_used_ocr = True
+                            result = ocr_provider.recognize(
+                                pixmap.tobytes("png"),
+                                page=page_number,
+                                language=ocr_language,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            result = None
+                            ocr_error = f"{type(exc).__name__}: {exc}"
 
                 merged, sources = _merge_page_text(text, result.text if result else "")
                 segments: list[TextSegment] = []

@@ -65,23 +65,36 @@ def test_ensure_schema_upgrades_legacy_database(tmp_path: Path) -> None:
             "course_packs.updated_at",
             "documents.status",
             "course_packs.origin",
+            "course_packs.course_version",
+            "course_packs.owner_id",
+            "course_packs.visibility",
+            "documents.owner_id",
+            "documents.visibility",
         ]
         assert ensure_schema(engine) == []
 
         inspector = inspect(engine)
         course_columns = {column["name"] for column in inspector.get_columns("course_packs")}
         document_columns = {column["name"] for column in inspector.get_columns("documents")}
-        assert {"description", "updated_at", "origin"} <= course_columns
-        assert "status" in document_columns
+        assert {
+            "description",
+            "updated_at",
+            "origin",
+            "course_version",
+            "owner_id",
+            "visibility",
+        } <= course_columns
+        assert {"status", "owner_id", "visibility"} <= document_columns
 
         with engine.connect() as connection:
-            description, updated_at, origin = connection.execute(
-                text("SELECT description, updated_at, origin FROM course_packs")
+            description, updated_at, origin, course_version = connection.execute(
+                text("SELECT description, updated_at, origin, course_version FROM course_packs")
             ).one()
             status = connection.execute(text("SELECT status FROM documents")).scalar_one()
         assert description is None
         assert updated_at is not None
         assert origin == "manual"
+        assert course_version == 1
         assert status == "indexed"
 
         with Session(engine) as session:
@@ -90,6 +103,7 @@ def test_ensure_schema_upgrades_legacy_database(tmp_path: Path) -> None:
             assert pack.description is None
             assert pack.updated_at is not None
             assert pack.origin == "manual"
+            assert pack.course_version == 1
     finally:
         engine.dispose()
 

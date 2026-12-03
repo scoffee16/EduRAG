@@ -8,12 +8,17 @@ import {
   createCourse,
   deleteCourse,
   deleteDocument,
+  getAuthStatus,
   getCourses,
   getDocument,
   getDocuments,
   getHistory,
   getOcrHealth,
+  getShowcasePrompts,
+  loginAdmin,
+  logoutAdmin,
   uploadDocument,
+  type AuthStatus,
   type CourseSummary,
   type DocumentDetail,
   type DocumentProgress,
@@ -23,6 +28,7 @@ import {
   type QueryPayload,
   type QueryResponse,
   type QueryStreamMeta,
+  type ShowcasePrompt,
 } from './api'
 import { fileExtension, formatClock } from './format'
 import AskPanel from './components/AskPanel'
@@ -130,6 +136,19 @@ export default function App({
   const [historyLoading, setHistoryLoading] = useState(true)
   const [historyError, setHistoryError] = useState('')
 
+  // 可选管理员鉴权状态（AUTH_REQUIRED=true 时展示登录入口并限制未授权写操作）
+  const [authStatus, setAuthStatus] = useState<AuthStatus>({
+    authenticated: false,
+    auth_required: false,
+    user: null,
+  })
+  const [loginOpen, setLoginOpen] = useState(false)
+  const [loginUsername, setLoginUsername] = useState('admin')
+  const [loginPassword, setLoginPassword] = useState('')
+  const [loginError, setLoginError] = useState('')
+  const [loggingIn, setLoggingIn] = useState(false)
+  const [showcasePrompts, setShowcasePrompts] = useState<ShowcasePrompt[]>([])
+
   const listRequest = useRef<AbortController | null>(null)
   const queryRequest = useRef<AbortController | null>(null)
   const courseRef = useRef(courseCode)
@@ -233,11 +252,14 @@ export default function App({
     }
   }, [])
 
-  // 首次挂载：课程列表 + OCR 状态 + 历史问答
+  // 首次挂载：课程列表 + OCR 状态 + 历史问答 + 可选鉴权状态
   useEffect(() => {
     const controller = new AbortController()
     void loadCourses()
     void loadHistory(controller.signal)
+    void getAuthStatus(controller.signal).then((status) => {
+      if (!controller.signal.aborted) setAuthStatus(status)
+    })
     getOcrHealth(controller.signal)
       .then((data) => {
         setOcr(data)
@@ -272,6 +294,11 @@ export default function App({
     setQueryState('idle')
     setQueryError({ message: '' })
     void loadDocuments(courseCode)
+    const controller = new AbortController()
+    void getShowcasePrompts(courseCode, controller.signal).then((items) => {
+      if (!controller.signal.aborted) setShowcasePrompts(items)
+    })
+    return () => controller.abort()
   }, [courseCode, loadDocuments])
 
   // 上传成功后轮询进度（1.5s 一次），indexed 刷新课程+文档，failed/超时给出可操作提示
@@ -502,10 +529,17 @@ export default function App({
     }
   }
 
-  const submitQuery = async (event?: FormEvent<HTMLFormElement>) => {
+  const submitQuery = async (
+    event?: FormEvent<HTMLFormElement>,
+    overrideQuestion?: string,
+  ) => {
     event?.preventDefault()
     const code = courseCode.trim()
-    if (!question.trim() || !code || queryState === 'loading') return
+    const targetQuestion = (overrideQuestion ?? question).trim()
+    if (!targetQuestion || !code || queryState === 'loading') return
+    if (overrideQuestion !== undefined) {
+      setQuestion(overrideQuestion)
+    }
     queryRequest.current?.abort()
     const controller = new AbortController()
     queryRequest.current = controller
@@ -515,7 +549,7 @@ export default function App({
     // 限定文档：有选择时传 1..N 个 document_ids；全课程则不传（兼容旧后端字段也不传）
     const documentIds = [...selectedDocuments]
     const payload: QueryPayload = {
-      question: question.trim(),
+      question: targetQuestion,
       course_code: code,
       ...(documentIds.length > 0 ? { document_ids: documentIds } : {}),
       top_k: topK,
@@ -636,6 +670,46 @@ export default function App({
             ? 'OCR 已关闭'
             : 'OCR 不可用'
 
+  const isWriteAllowed = !authStatus.auth_required || authStatus.user?.role === 'admin'
+
+  const handleAdminLogin = useCallback(
+    async (event: FormEvent) => {
+      event.preventDefault()
+      if (!loginUsername.trim() || !loginPassword) {
+        setLoginError('请输入管理员用户名和密码')
+        return
+      }
+      setLoggingIn(true)
+      setLoginError('')
+      try {
+        const res = await loginAdmin(loginUsername.trim(), loginPassword)
+        setAuthStatus({
+          authenticated: true,
+          auth_required: true,
+          user: res.user,
+        })
+        setLoginPassword('')
+        setLoginOpen(false)
+        void loadCourses()
+      } catch (error) {
+        setLoginError(errorText(error))
+      } finally {
+        setLoggingIn(false)
+      }
+    },
+    [loginUsername, loginPassword, loadCourses],
+  )
+
+  const handleAdminLogout = useCallback(() => {
+    logoutAdmin()
+    setAuthStatus((prev) => ({
+      ...prev,
+      authenticated: false,
+      user: null,
+    }))
+    void loadCourses()
+  }, [loadCourses])
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -670,10 +744,78 @@ export default function App({
           <Server size={14} aria-hidden="true" />
           <span className={`live-dot ${ocr?.status === 'ok' ? 'ok' : 'idle'}`} />
           <span>{ocrLabel}</span>
+          {authStatus.auth_required &&
+            (authStatus.user?.role === 'admin' ? (
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={handleAdminLogout}
+                data-testid="admin-logout-btn"
+              >
+                退出 ({authStatus.user.username})
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => {
+                  setLoginError('')
+                  setLoginOpen((open) => !open)
+                }}
+                data-testid="admin-login-toggle"
+              >
+                管理员登录
+              </button>
+            ))}
         </div>
       </header>
 
       <main className="workspace">
+        {authStatus.auth_required && loginOpen && authStatus.user?.role !== 'admin' && (
+          <form
+            className="course-notice"
+            onSubmit={(event) => void handleAdminLogin(event)}
+            data-testid="admin-login-form"
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '8px',
+              alignItems: 'center',
+              padding: '10px 14px',
+              borderRadius: '10px',
+              border: '1px solid var(--border-subtle, #e2e8f0)',
+              background: 'var(--surface-card, #ffffff)',
+              marginBottom: '12px',
+            }}
+          >
+            <strong>管理员登录</strong>
+            <input
+              type="text"
+              placeholder="用户名"
+              aria-label="管理员用户名"
+              value={loginUsername}
+              onChange={(event) => setLoginUsername(event.target.value)}
+            />
+            <input
+              type="password"
+              placeholder="密码"
+              aria-label="管理员密码"
+              value={loginPassword}
+              onChange={(event) => setLoginPassword(event.target.value)}
+            />
+            <button type="submit" className="primary-btn" disabled={loggingIn}>
+              {loggingIn ? '登录中…' : '登录'}
+            </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => setLoginOpen(false)}
+            >
+              取消
+            </button>
+            {loginError && <span style={{ color: '#dc2626' }}>{loginError}</span>}
+          </form>
+        )}
         {courseNotice && (
           <StatusNotice
             tone={courseNotice.tone}
@@ -703,6 +845,10 @@ export default function App({
               queryState={queryState}
               queryError={queryError}
               answer={answer}
+              showcasePrompts={showcasePrompts}
+              onSelectShowcasePrompt={(prompt) => {
+                void submitQuery(undefined, prompt.question)
+              }}
               onSubmit={(event) => void submitQuery(event)}
             />
             <HistoryPanel items={history} loading={historyLoading} error={historyError} />
@@ -714,33 +860,39 @@ export default function App({
                 {coursesError} 可在上方「手动新建课程」里输入课程代码与名称后创建或切换课程。
               </StatusNotice>
             )}
-            <UploadPanel
-              courseCode={courseCode}
-              courseName={currentCourse?.name}
-              file={file}
-              phase={uploadPhase}
-              progress={uploadProgress}
-              detail={uploadDetail}
-              errorMessage={uploadError}
-              errorCode={uploadErrorCode}
-              requestId={uploadRequestId}
-              ocr={ocr}
-              ocrState={ocrState}
-              onFileChange={(next) => {
-                setFile(next)
-                if (!BUSY_PHASES.includes(uploadPhase)) {
-                  setUploadPhase('idle')
-                  setUploadDetail(null)
-                  setUploadProgress(null)
-                  setUploadError('')
-                  setUploadErrorCode(null)
-                }
-              }}
-              onUpload={() => void submitUpload()}
-              onRetry={() => void submitUpload()}
-              onCancelPolling={cancelPolling}
-              onRefreshLists={refreshLists}
-            />
+            {isWriteAllowed ? (
+              <UploadPanel
+                courseCode={courseCode}
+                courseName={currentCourse?.name}
+                file={file}
+                phase={uploadPhase}
+                progress={uploadProgress}
+                detail={uploadDetail}
+                errorMessage={uploadError}
+                errorCode={uploadErrorCode}
+                requestId={uploadRequestId}
+                ocr={ocr}
+                ocrState={ocrState}
+                onFileChange={(next) => {
+                  setFile(next)
+                  if (!BUSY_PHASES.includes(uploadPhase)) {
+                    setUploadPhase('idle')
+                    setUploadDetail(null)
+                    setUploadProgress(null)
+                    setUploadError('')
+                    setUploadErrorCode(null)
+                  }
+                }}
+                onUpload={() => void submitUpload()}
+                onRetry={() => void submitUpload()}
+                onCancelPolling={cancelPolling}
+                onRefreshLists={refreshLists}
+              />
+            ) : (
+              <StatusNotice tone="info" title="公开访客只读模式">
+                你可以自由选择公开课程、发起问答与查看当前浏览器的历史记录；上传或删除课件请点击右上角「管理员登录」。
+              </StatusNotice>
+            )}
             <DocumentList
               documents={documents}
               courses={courses}

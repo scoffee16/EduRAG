@@ -172,6 +172,31 @@ def parse_bing_results(
     return parser.results[:max_results]
 
 
+_SHARED_HTTP_LIMITS = httpx.Limits(max_keepalive_connections=10, max_connections=20)
+_shared_async_bing_clients: dict[float, httpx.AsyncClient] = {}
+
+
+def _shared_async_bing_client(timeout: float) -> httpx.AsyncClient:
+    key = max(0.5, float(timeout))
+    client = _shared_async_bing_clients.get(key)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            headers=BING_HEADERS,
+            timeout=key,
+            follow_redirects=True,
+            limits=_SHARED_HTTP_LIMITS,
+        )
+        _shared_async_bing_clients[key] = client
+    return client
+
+
+async def close_async_web_search_clients() -> None:
+    for client in list(_shared_async_bing_clients.values()):
+        if not client.is_closed:
+            await client.aclose()
+    _shared_async_bing_clients.clear()
+
+
 class BingWebSearch:
     """Minimal Bing HTML scraper used as the default web search provider."""
 
@@ -180,8 +205,10 @@ class BingWebSearch:
         client: httpx.Client | None = None,
         *,
         timeout: float = DEFAULT_TIMEOUT_S,
+        async_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._client = client
+        self._async_client = async_client
         self._timeout = timeout
 
     def search(
@@ -198,6 +225,20 @@ class BingWebSearch:
             return []
         return parse_bing_results(html_text, max_results=max_results)
 
+    async def asearch(
+        self, query: str, *, max_results: int = DEFAULT_MAX_RESULTS
+    ) -> list[dict[str, str]]:
+        """Async version of :meth:`search` using a pooled ``httpx.AsyncClient``."""
+
+        if not query or not query.strip():
+            return []
+        try:
+            html_text = await self._afetch(query)
+        except Exception as exc:  # noqa: BLE001 - web search must never fail a query
+            logger.warning("Bing async web search request failed: %s", exc)
+            return []
+        return parse_bing_results(html_text, max_results=max_results)
+
     def _fetch(self, query: str) -> str:
         params = {"q": query}
         if self._client is not None:
@@ -210,6 +251,17 @@ class BingWebSearch:
                 timeout=self._timeout,
                 follow_redirects=True,
             )
+        response.raise_for_status()
+        return response.text
+
+    async def _afetch(self, query: str) -> str:
+        params = {"q": query}
+        if self._client is not None:
+            import anyio
+
+            return await anyio.to_thread.run_sync(self._fetch, query)
+        client = self._async_client or _shared_async_bing_client(self._timeout)
+        response = await client.get(BING_SEARCH_URL, params=params)
         response.raise_for_status()
         return response.text
 

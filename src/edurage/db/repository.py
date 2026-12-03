@@ -38,14 +38,28 @@ def list_documents(session: Session, course_id: UUID | None = None) -> Sequence[
     return session.scalars(statement).all()
 
 
+def bump_course_version(session: Session, course_id: UUID) -> int | None:
+    """Increment ``course_version`` for cache and BM25 index invalidation."""
+
+    course = session.get(CoursePack, course_id)
+    if course is None:
+        return None
+    course.course_version = int(course.course_version or 1) + 1
+    course.updated_at = datetime.now(UTC)
+    session.flush()
+    return course.course_version
+
+
 def delete_document(session: Session, document_id: UUID) -> bool:
     """Delete a document and its chunks, returning whether it existed."""
 
     document = session.get(Document, document_id)
     if document is None:
         return False
+    course_id = document.course_id
     session.delete(document)
     session.flush()
+    bump_course_version(session, course_id)
     return True
 
 
@@ -135,9 +149,16 @@ def set_document_status(
         document_metadata.pop("error_code", None)
     document.document_metadata = document_metadata
     document.status = str(status)
+    if str(status) == "indexed":
+        bump_course_version(session, document.course_id)
 
 
-def get_document_detail(session: Session, document_id: str | UUID) -> dict[str, Any] | None:
+def get_document_detail(
+    session: Session,
+    document_id: str | UUID,
+    *,
+    public_only: bool = False,
+) -> dict[str, Any] | None:
     """Return the API-facing document detail payload, including live progress."""
 
     try:
@@ -146,6 +167,11 @@ def get_document_detail(session: Session, document_id: str | UUID) -> dict[str, 
         return None
     document = session.get(Document, document_uuid)
     if document is None:
+        return None
+    if public_only and (
+        str(getattr(document, "visibility", "public") or "public") != "public"
+        or str(getattr(document.course_pack, "visibility", "public") or "public") != "public"
+    ):
         return None
     return _document_detail_payload(document)
 
@@ -167,11 +193,21 @@ class SqlAlchemyDocumentRepository:
                 return None
             return _document_summary_payload(document)
 
-    def list_documents(self, course_code: str | None = None) -> Sequence[dict[str, Any]]:
+    def list_documents(
+        self,
+        course_code: str | None = None,
+        *,
+        public_only: bool = False,
+    ) -> Sequence[dict[str, Any]]:
         with self.session_factory() as session:
             statement = select(Document).join(CoursePack).order_by(Document.filename)
             if course_code is not None:
                 statement = statement.where(CoursePack.code == course_code)
+            if public_only:
+                statement = statement.where(
+                    Document.visibility == "public",
+                    CoursePack.visibility == "public",
+                )
             documents = session.scalars(statement).all()
             return [_document_summary_payload(document) for document in documents]
 
@@ -220,9 +256,11 @@ class SqlAlchemyDocumentRepository:
                 metadata_patch=metadata_patch,
             )
 
-    def get_document_detail(self, document_id: str) -> dict[str, Any] | None:
+    def get_document_detail(
+        self, document_id: str, *, public_only: bool = False
+    ) -> dict[str, Any] | None:
         with self.session_factory() as session:
-            return get_document_detail(session, document_id)
+            return get_document_detail(session, document_id, public_only=public_only)
 
     def delete_document(self, document_id: str) -> None:
         try:

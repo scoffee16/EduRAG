@@ -136,6 +136,25 @@ def _matches_scope(
     return not document_ids or payload.get("document_id") in document_ids
 
 
+async def _aembed_query(embedder: Any, question: str) -> list[float]:
+    method = getattr(embedder, "aembed_query", None)
+    if callable(method):
+        vector = await method(question)
+    else:
+        import anyio
+
+        return await anyio.to_thread.run_sync(_embed_query, embedder, question)
+    if hasattr(vector, "tolist"):
+        vector = vector.tolist()
+    vector = list(vector)
+    dimensions = int(_setting("embedding_dim", 1024))
+    if len(vector) != dimensions:
+        raise ValueError(
+            f"Query embedding must be a one-dimensional vector of length {dimensions}"
+        )
+    return [float(value) for value in vector]
+
+
 def _search(client: QdrantClient, kwargs: dict[str, Any]) -> Any:
     search = getattr(client, "search", None)
     if search is not None:
@@ -159,27 +178,21 @@ class Retriever:
         embedder: Embedder,
         client: QdrantClient,
         collection_name: str = "edurage_chunks",
+        *,
+        async_client: Any | None = None,
     ) -> None:
         self.embedder = embedder
         self.client = client
+        self.async_client = async_client
         self.collection_name = collection_name
 
-    def retrieve(
+    def _build_query_kwargs(
         self,
-        question: str,
-        course_code: str | None = None,
-        top_k: int | None = None,
-        document_id: str | None = None,
-        *,
-        document_ids: Sequence[str] | None = None,
-        timings: Timings | None = None,
-    ) -> list[dict[str, Any]]:
-        scope = normalize_document_ids(document_ids, document_id)
-        if scope and course_code is None:
-            raise ValueError("course_code is required when document_ids is provided")
-        embedding_started = time.perf_counter()
-        vector = _embed_query(self.embedder, question)
-        record_milliseconds(timings, "query_embedding_ms", embedding_started)
+        vector: list[float],
+        course_code: str | None,
+        scope: list[str],
+        top_k: int | None,
+    ) -> dict[str, Any]:
         limit = top_k or int(_setting("top_k", 5))
         kwargs: dict[str, Any] = {
             "collection_name": self.collection_name,
@@ -199,8 +212,73 @@ class Retriever:
             conditions.append(_document_condition(scope))
         if conditions:
             kwargs["query_filter"] = _CompatFilter(must=conditions)
+        return kwargs
+
+    def retrieve(
+        self,
+        question: str,
+        course_code: str | None = None,
+        top_k: int | None = None,
+        document_id: str | None = None,
+        *,
+        document_ids: Sequence[str] | None = None,
+        timings: Timings | None = None,
+    ) -> list[dict[str, Any]]:
+        scope = normalize_document_ids(document_ids, document_id)
+        if scope and course_code is None:
+            raise ValueError("course_code is required when document_ids is provided")
+        embedding_started = time.perf_counter()
+        vector = _embed_query(self.embedder, question)
+        record_milliseconds(timings, "query_embedding_ms", embedding_started)
+        kwargs = self._build_query_kwargs(vector, course_code, scope, top_k)
         search_started = time.perf_counter()
         result = _search(self.client, kwargs)
+        record_milliseconds(timings, "vector_search_ms", search_started)
+        points = getattr(result, "points", result)
+        hits = [
+            hit
+            for point in (points or [])
+            if (hit := _point_to_hit(point))
+            and _matches_scope(
+                hit,
+                course_code=course_code,
+                document_ids=scope,
+            )
+        ]
+        if timings is not None:
+            timings["vector_hits"] = len(hits)
+        return sorted(hits, key=_score, reverse=True)
+
+    async def aretrieve(
+        self,
+        question: str,
+        course_code: str | None = None,
+        top_k: int | None = None,
+        document_id: str | None = None,
+        *,
+        document_ids: Sequence[str] | None = None,
+        timings: Timings | None = None,
+    ) -> list[dict[str, Any]]:
+        scope = normalize_document_ids(document_ids, document_id)
+        if scope and course_code is None:
+            raise ValueError("course_code is required when document_ids is provided")
+        embedding_started = time.perf_counter()
+        vector = await _aembed_query(self.embedder, question)
+        record_milliseconds(timings, "query_embedding_ms", embedding_started)
+        kwargs = self._build_query_kwargs(vector, course_code, scope, top_k)
+        search_started = time.perf_counter()
+        if self.async_client is not None:
+            result = await self.async_client.query_points(
+                collection_name=kwargs["collection_name"],
+                query=kwargs["query_vector"],
+                limit=kwargs["limit"],
+                query_filter=kwargs.get("query_filter"),
+                with_payload=kwargs["with_payload"],
+            )
+        else:
+            import anyio
+
+            result = await anyio.to_thread.run_sync(_search, self.client, kwargs)
         record_milliseconds(timings, "vector_search_ms", search_started)
         points = getattr(result, "points", result)
         hits = [

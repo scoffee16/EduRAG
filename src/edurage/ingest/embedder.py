@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from edurage.core.config import Settings, get_settings
-from edurage.llm.client import get_embedding_client
+from edurage.llm.client import get_async_embedding_client, get_embedding_client
 
 MAX_EMBEDDING_BATCH_SIZE = 10
 EMBEDDING_DIMENSIONS = 1024
@@ -40,9 +40,14 @@ class OpenAIEmbedder:
         settings: Settings | None = None,
         dimensions: int | None = None,
         batch_size: int | None = None,
+        async_client: EmbeddingClient | None = None,
     ) -> None:
         settings = settings or get_settings()
+        self._custom_client = client is not None
         self.client = client or get_embedding_client(settings)
+        self.async_client = async_client or (
+            None if self._custom_client else get_async_embedding_client(settings)
+        )
         self.model = model or settings.embedding_model
         self.dimensions = dimensions or settings.embedding_dim
         self.batch_size = min(
@@ -53,6 +58,22 @@ class OpenAIEmbedder:
             raise ValueError("batch_size must be at least 1")
         if self.dimensions < 1:
             raise ValueError("dimensions must be at least 1")
+
+    def _parse_batch_response(self, response: Any, batch_len: int) -> list[list[float]]:
+        data = list(response.data)
+        if len(data) != batch_len:
+            raise ValueError("Embedding API returned a different number of vectors than inputs")
+        if all(hasattr(item, "index") for item in data):
+            data.sort(key=lambda item: item.index)
+        vectors: list[list[float]] = []
+        for item in data:
+            vector = list(item.embedding)
+            if len(vector) != self.dimensions:
+                raise ValueError(
+                    f"Expected {self.dimensions} embedding dimensions, received {len(vector)}"
+                )
+            vectors.append([float(value) for value in vector])
+        return vectors
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         """Embed inputs in API calls of at most ten strings."""
@@ -65,26 +86,36 @@ class OpenAIEmbedder:
                 input=batch,
                 dimensions=self.dimensions,
             )
-            data = list(response.data)
-            if len(data) != len(batch):
-                raise ValueError("Embedding API returned a different number of vectors than inputs")
-
-            if all(hasattr(item, "index") for item in data):
-                data.sort(key=lambda item: item.index)
-            for item in data:
-                vector = list(item.embedding)
-                if len(vector) != self.dimensions:
-                    raise ValueError(
-                        f"Expected {self.dimensions} embedding dimensions, "
-                        f"received {len(vector)}"
-                    )
-                results.append([float(value) for value in vector])
+            results.extend(self._parse_batch_response(response, len(batch)))
         return results
 
     def embed_query(self, text: str) -> list[float]:
         """Embed one query string as a single vector."""
 
         return self.embed([text])[0]
+
+    async def aembed(self, texts: Sequence[str]) -> list[list[float]]:
+        """Async version of :meth:`embed` using the pooled AsyncOpenAI client."""
+
+        if self.async_client is None:
+            import anyio
+
+            return await anyio.to_thread.run_sync(self.embed, texts)
+        results: list[list[float]] = []
+        for offset in range(0, len(texts), self.batch_size):
+            batch = list(texts[offset : offset + self.batch_size])
+            response = await self.async_client.embeddings.create(
+                model=self.model,
+                input=batch,
+                dimensions=self.dimensions,
+            )
+            results.extend(self._parse_batch_response(response, len(batch)))
+        return results
+
+    async def aembed_query(self, text: str) -> list[float]:
+        """Async version of :meth:`embed_query`."""
+
+        return (await self.aembed([text]))[0]
 
 
 class HashingEmbedder:
@@ -111,3 +142,9 @@ class HashingEmbedder:
         """Embed one query string as a single vector."""
 
         return self.embed([text])[0]
+
+    async def aembed(self, texts: Sequence[str]) -> list[list[float]]:
+        return self.embed(texts)
+
+    async def aembed_query(self, text: str) -> list[float]:
+        return self.embed_query(text)

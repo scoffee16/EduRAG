@@ -135,8 +135,10 @@ def test_markdown_table_lists_baseline_and_hybrid() -> None:
     results = {
         "baseline": evaluate([question], retriever),
         "hybrid": evaluate([question], retriever),
+        "hybrid_rerank": evaluate([question], retriever),
     }
     markdown = _format_markdown(results, 5)
     assert "| Mode | N | Recall@5 | MRR | Citation page acc | Misses |" in markdown
     assert "| baseline | 1 | 1.0000 | 1.0000 | 1.0000 | 0 |" in markdown
     assert "| hybrid | 1 | 1.0000 | 1.0000 | 1.0000 | 0 |" in markdown
+    assert "| hybrid_rerank | 1 | 1.0000 | 1.0000 | 1.0000 | 0 |" in markdown

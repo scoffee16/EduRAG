@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 from uuid import UUID, uuid4
@@ -32,6 +33,86 @@ class RateLimiter:
         return True
 
 
+class IPRateLimiter:
+    """Bounded per-IP sliding-window rate limiter with expired-bucket cleanup."""
+
+    def __init__(
+        self,
+        limit: int,
+        *,
+        max_ips: int = 10000,
+        window_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.limit = max(1, int(limit))
+        self.max_ips = max(1, int(max_ips))
+        self.window_seconds = max(1.0, float(window_seconds))
+        self.clock = clock
+        self.buckets: OrderedDict[str, deque[float]] = OrderedDict()
+        self._lock = threading.Lock()
+        self._ops = 0
+
+    def _prune_expired(self, now: float) -> None:
+        # Remove empty/expired buckets starting from least-recently-used.
+        to_delete: list[str] = []
+        for ip, events in self.buckets.items():
+            while events and now - events[0] >= self.window_seconds:
+                events.popleft()
+            if not events:
+                to_delete.append(ip)
+            else:
+                # Active bucket seen later; keep scanning only a bounded prefix.
+                if len(to_delete) >= 64:
+                    break
+        for ip in to_delete:
+            self.buckets.pop(ip, None)
+
+    def allow(self, key: str = "global") -> bool:
+        now = self.clock()
+        normalized = (key or "unknown").strip() or "unknown"
+        with self._lock:
+            self._ops += 1
+            if self._ops % 256 == 0 or len(self.buckets) >= self.max_ips:
+                self._prune_expired(now)
+
+            events = self.buckets.get(normalized)
+            if events is None:
+                while len(self.buckets) >= self.max_ips:
+                    self.buckets.popitem(last=False)
+                events = deque()
+                self.buckets[normalized] = events
+            else:
+                self.buckets.move_to_end(normalized)
+                while events and now - events[0] >= self.window_seconds:
+                    events.popleft()
+
+            if len(events) >= self.limit:
+                return False
+            events.append(now)
+            return True
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self.buckets)
+
+
+def extract_client_ip(request: Request, *, trust_proxy_headers: bool = False) -> str:
+    """Resolve client IP, honouring X-Forwarded-For only when behind a trusted proxy."""
+
+    if trust_proxy_headers:
+        forwarded = request.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            first = forwarded.split(",", 1)[0].strip()
+            if first:
+                return first
+        real_ip = request.headers.get("X-Real-IP", "").strip()
+        if real_ip:
+            return real_ip
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
 def safe_request_id(value: str | None) -> str:
     if value:
         try:
@@ -49,19 +130,31 @@ class RequestControlsMiddleware(BaseHTTPMiddleware):
     so releasing the semaphore there would let unbounded streams run at once.
     """
 
-    def __init__(self, app, *, rate_limit: int, max_concurrency: int) -> None:
+    def __init__(
+        self,
+        app,
+        *,
+        rate_limit: int,
+        max_concurrency: int,
+        max_ips: int = 10000,
+        trust_proxy_headers: bool = False,
+    ) -> None:
         super().__init__(app)
-        self.limiter = RateLimiter(rate_limit)
+        self.limiter = IPRateLimiter(rate_limit, max_ips=max_ips)
+        self.trust_proxy_headers = trust_proxy_headers
         self.semaphore = asyncio.Semaphore(max(1, max_concurrency))
 
     async def dispatch(self, request: Request, call_next) -> Response:
         request_id = safe_request_id(request.headers.get("X-Request-ID"))
         request.state.request_id = request_id
         token = request_id_context.set(request_id)
+        client_ip = extract_client_ip(
+            request, trust_proxy_headers=self.trust_proxy_headers
+        )
         try:
             if request.url.path.startswith("/api/v1/health"):
                 response = await call_next(request)
-            elif not self.limiter.allow():
+            elif not self.limiter.allow(client_ip):
                 raise APIError(
                     429, "rate_limited", "Too many requests", headers={"Retry-After": "60"}
                 )

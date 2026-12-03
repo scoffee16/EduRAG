@@ -21,10 +21,16 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import delete, distinct, func, select
+from sqlalchemy import delete, distinct, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from edurage.api.auth import (
+    AuthenticatedUser,
+    get_current_user_optional,
+    parse_uuid_or_none,
+    require_admin,
+)
 from edurage.api.deps import DocumentLifecycleService, get_document_lifecycle_service
 from edurage.api.errors import APIError
 from edurage.core.config import get_settings
@@ -83,8 +89,9 @@ def get_session_factory() -> sessionmaker[Session]:
 @router.get("/courses", response_model=list[CourseSummary])
 def list_courses(
     session_factory: Annotated[sessionmaker[Session], Depends(get_session_factory)],
+    user: Annotated[AuthenticatedUser | None, Depends(get_current_user_optional)] = None,
 ) -> list[CourseSummary]:
-    """Return every course pack with its document and chunk counts."""
+    """Return accessible course packs with document and chunk counts."""
 
     statement = (
         select(
@@ -99,17 +106,24 @@ def list_courses(
         )
         .outerjoin(Document, Document.course_id == CoursePack.id)
         .outerjoin(Chunk, Chunk.document_id == Document.id)
-        .group_by(
-            CoursePack.id,
-            CoursePack.code,
-            CoursePack.name,
-            CoursePack.description,
-            CoursePack.origin,
-            CoursePack.config,
-            CoursePack.updated_at,
-        )
-        .order_by(CoursePack.code)
     )
+    if user is None or user.role != "admin":
+        owner_uuid = parse_uuid_or_none(user.id) if user is not None else None
+        if owner_uuid is not None:
+            statement = statement.where(
+                or_(CoursePack.visibility == "public", CoursePack.owner_id == owner_uuid)
+            )
+        else:
+            statement = statement.where(CoursePack.visibility == "public")
+    statement = statement.group_by(
+        CoursePack.id,
+        CoursePack.code,
+        CoursePack.name,
+        CoursePack.description,
+        CoursePack.origin,
+        CoursePack.config,
+        CoursePack.updated_at,
+    ).order_by(CoursePack.code)
     with session_factory() as session:
         rows = session.execute(statement).all()
 
@@ -138,6 +152,7 @@ def list_courses(
 def create_course(
     payload: CourseCreateRequest,
     session_factory: Annotated[sessionmaker[Session], Depends(get_session_factory)],
+    admin: Annotated[AuthenticatedUser | None, Depends(require_admin)] = None,
 ) -> CourseSummary:
     """Create a manually managed course pack."""
 
@@ -154,6 +169,8 @@ def create_course(
             description=payload.description or "",
             config={},
             origin="manual",
+            owner_id=parse_uuid_or_none(admin.id) if admin is not None else None,
+            visibility="public",
         )
         session.add(course)
         try:
@@ -188,6 +205,7 @@ def delete_course(
         DocumentLifecycleService, Depends(get_document_lifecycle_service)
     ],
     force: Annotated[bool, Query()] = False,
+    _admin: Annotated[AuthenticatedUser | None, Depends(require_admin)] = None,
 ) -> Response:
     """Delete one manually managed course pack.
 

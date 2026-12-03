@@ -112,6 +112,8 @@ class SqlAlchemyQueryHistoryRepository:
         latency_ms: float | None = None,
         timings: Mapping[str, Any] | None = None,
         request_id: str | None = None,
+        client_session_id: str | None = None,
+        user_id: str | None = None,
     ) -> None:
         """Persist one answered question together with its scope snapshots."""
 
@@ -120,6 +122,12 @@ class SqlAlchemyQueryHistoryRepository:
             for document_id in (document_ids or [])
             if str(document_id).strip()
         ]
+        parsed_user_id: UUID | None = None
+        if user_id:
+            try:
+                parsed_user_id = UUID(str(user_id))
+            except (ValueError, TypeError):
+                parsed_user_id = None
         with self.session_factory.begin() as session:
             session.add(
                 QueryHistory(
@@ -135,13 +143,21 @@ class SqlAlchemyQueryHistoryRepository:
                     latency_ms=latency_ms,
                     timings=dict(timings) if timings else None,
                     request_id=request_id,
+                    client_session_id=client_session_id,
+                    user_id=parsed_user_id,
                 )
             )
 
     def list_recent(
-        self, *, course_code: str | None = None, limit: int = 20
+        self,
+        *,
+        course_code: str | None = None,
+        limit: int = 20,
+        client_session_id: str | None = None,
+        user_id: str | None = None,
+        isolate: bool = False,
     ) -> list[dict[str, Any]]:
-        """Return recent history entries newest first, optionally by course."""
+        """Return recent history entries newest first, scoped by user/session when present."""
 
         statement = (
             select(QueryHistory)
@@ -150,6 +166,16 @@ class SqlAlchemyQueryHistoryRepository:
         )
         if course_code is not None:
             statement = statement.where(QueryHistory.course_code == course_code)
+        if user_id:
+            try:
+                parsed_uid = UUID(str(user_id))
+            except (ValueError, TypeError):
+                return []
+            statement = statement.where(QueryHistory.user_id == parsed_uid)
+        elif client_session_id:
+            statement = statement.where(QueryHistory.client_session_id == client_session_id)
+        elif isolate:
+            return []
         with self.session_factory() as session:
             rows = session.scalars(statement).all()
         return [_history_item(row) for row in rows]

@@ -24,6 +24,13 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("documents", "status"),
     ("course_packs", "origin"),
     ("query_history", "timings"),
+    ("course_packs", "course_version"),
+    ("course_packs", "owner_id"),
+    ("course_packs", "visibility"),
+    ("documents", "owner_id"),
+    ("documents", "visibility"),
+    ("query_history", "client_session_id"),
+    ("query_history", "user_id"),
 )
 
 _POSTGRESQL_STATEMENTS: dict[tuple[str, str], tuple[str, ...]] = {
@@ -41,6 +48,27 @@ _POSTGRESQL_STATEMENTS: dict[tuple[str, str], tuple[str, ...]] = {
     ),
     ("query_history", "timings"): (
         "ALTER TABLE query_history ADD COLUMN timings JSONB NULL",
+    ),
+    ("course_packs", "course_version"): (
+        "ALTER TABLE course_packs ADD COLUMN course_version INTEGER NOT NULL DEFAULT 1",
+    ),
+    ("course_packs", "owner_id"): (
+        "ALTER TABLE course_packs ADD COLUMN owner_id UUID NULL",
+    ),
+    ("course_packs", "visibility"): (
+        "ALTER TABLE course_packs ADD COLUMN visibility VARCHAR(16) NOT NULL DEFAULT 'public'",
+    ),
+    ("documents", "owner_id"): (
+        "ALTER TABLE documents ADD COLUMN owner_id UUID NULL",
+    ),
+    ("documents", "visibility"): (
+        "ALTER TABLE documents ADD COLUMN visibility VARCHAR(16) NOT NULL DEFAULT 'public'",
+    ),
+    ("query_history", "client_session_id"): (
+        "ALTER TABLE query_history ADD COLUMN client_session_id VARCHAR(64) NULL",
+    ),
+    ("query_history", "user_id"): (
+        "ALTER TABLE query_history ADD COLUMN user_id UUID NULL",
     ),
 }
 
@@ -63,6 +91,27 @@ _SQLITE_STATEMENTS: dict[tuple[str, str], tuple[str, ...]] = {
     ("query_history", "timings"): (
         "ALTER TABLE query_history ADD COLUMN timings JSON NULL",
     ),
+    ("course_packs", "course_version"): (
+        "ALTER TABLE course_packs ADD COLUMN course_version INTEGER NOT NULL DEFAULT 1",
+    ),
+    ("course_packs", "owner_id"): (
+        "ALTER TABLE course_packs ADD COLUMN owner_id CHAR(32) NULL",
+    ),
+    ("course_packs", "visibility"): (
+        "ALTER TABLE course_packs ADD COLUMN visibility VARCHAR(16) NOT NULL DEFAULT 'public'",
+    ),
+    ("documents", "owner_id"): (
+        "ALTER TABLE documents ADD COLUMN owner_id CHAR(32) NULL",
+    ),
+    ("documents", "visibility"): (
+        "ALTER TABLE documents ADD COLUMN visibility VARCHAR(16) NOT NULL DEFAULT 'public'",
+    ),
+    ("query_history", "client_session_id"): (
+        "ALTER TABLE query_history ADD COLUMN client_session_id VARCHAR(64) NULL",
+    ),
+    ("query_history", "user_id"): (
+        "ALTER TABLE query_history ADD COLUMN user_id CHAR(32) NULL",
+    ),
 }
 
 # Conservative fallback for dialects without a dedicated statement set.
@@ -84,6 +133,27 @@ _GENERIC_STATEMENTS: dict[tuple[str, str], tuple[str, ...]] = {
     ),
     ("query_history", "timings"): (
         "ALTER TABLE query_history ADD COLUMN timings JSON NULL",
+    ),
+    ("course_packs", "course_version"): (
+        "ALTER TABLE course_packs ADD COLUMN course_version INTEGER NOT NULL DEFAULT 1",
+    ),
+    ("course_packs", "owner_id"): (
+        "ALTER TABLE course_packs ADD COLUMN owner_id CHAR(32) NULL",
+    ),
+    ("course_packs", "visibility"): (
+        "ALTER TABLE course_packs ADD COLUMN visibility VARCHAR(16) NOT NULL DEFAULT 'public'",
+    ),
+    ("documents", "owner_id"): (
+        "ALTER TABLE documents ADD COLUMN owner_id CHAR(32) NULL",
+    ),
+    ("documents", "visibility"): (
+        "ALTER TABLE documents ADD COLUMN visibility VARCHAR(16) NOT NULL DEFAULT 'public'",
+    ),
+    ("query_history", "client_session_id"): (
+        "ALTER TABLE query_history ADD COLUMN client_session_id VARCHAR(64) NULL",
+    ),
+    ("query_history", "user_id"): (
+        "ALTER TABLE query_history ADD COLUMN user_id CHAR(32) NULL",
     ),
 }
 

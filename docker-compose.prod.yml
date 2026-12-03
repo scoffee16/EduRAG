@@ -1,0 +1,139 @@
+# Production stack tuned for a 2 vCPU / 2 GiB RAM (+ 2 GiB Swap) Tokyo VPS.
+# Default starts 4 services: caddy, postgres, api, worker (total mem_limit ~1.54 GiB).
+# Prebuild images off-box before deploying: see docs/deployment-prod.md.
+name: edurage-prod
+
+x-app-env: &app-env
+  EDURAGE_ENV: prod
+  EDURAGE_API_HOST: 0.0.0.0
+  EDURAGE_API_PORT: 8000
+  EDURAGE_LOCAL_STORAGE_DIR: /data/storage
+  EDURAGE_VLM_CACHE_DIR: /home/edurage/.cache/edurage/vlm
+  # Production defaults enforced explicitly (still overridable only via compose override)
+  EDURAGE_AUTH_REQUIRED: "true"
+  EDURAGE_INGEST_QUEUE_ENABLED: "true"
+  EDURAGE_TRUST_PROXY_HEADERS: "true"
+  EDURAGE_BM25_ENABLED: "true"
+  EDURAGE_RERANK_ENABLED: "true"
+  EDURAGE_QUERY_CACHE_ENABLED: "true"
+
+services:
+  caddy:
+    image: ${EDURAGE_WEB_IMAGE:-edurage-web:prod}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.web
+    mem_limit: 128m
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    env_file:
+      - path: ${EDURAGE_ENV_FILE:-.env.prod}
+        required: false
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    mem_limit: 450m
+    command:
+      - postgres
+      - -c
+      - shared_buffers=192MB
+      - -c
+      - max_connections=40
+      - -c
+      - work_mem=4MB
+      - -c
+      - effective_cache_size=384MB
+    env_file:
+      - path: ${EDURAGE_ENV_FILE:-.env.prod}
+        required: false
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $${POSTGRES_USER:-edurage} -d $${POSTGRES_DB:-edurage}
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  api:
+    image: ${EDURAGE_API_IMAGE:-edurage-api:prod}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    mem_limit: 450m
+    env_file:
+      - path: ${EDURAGE_ENV_FILE:-.env.prod}
+        required: false
+    environment:
+      <<: *app-env
+    volumes:
+      - edurage_storage:/data/storage
+      - edurage_vlm_cache:/home/edurage/.cache/edurage
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  worker:
+    image: ${EDURAGE_API_IMAGE:-edurage-api:prod}
+    command: ["python", "-m", "edurage.worker"]
+    mem_limit: 512m
+    env_file:
+      - path: ${EDURAGE_ENV_FILE:-.env.prod}
+        required: false
+    environment:
+      <<: *app-env
+    volumes:
+      - edurage_storage:/data/storage
+      - edurage_vlm_cache:/home/edurage/.cache/edurage
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Optional emergency / local benchmark profile (disabled by default)
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    profiles: ["local-qdrant"]
+    mem_limit: 384m
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333'
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:
+  postgres_data:
+  edurage_storage:
+  edurage_vlm_cache:
+  qdrant_data:

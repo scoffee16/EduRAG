@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
@@ -40,12 +42,22 @@ class DocumentDetailResponse(BaseModel):
 MAX_DOCUMENT_IDS = 50
 
 
+class ConversationTurn(BaseModel):
+    """One recent conversation message or Q&A turn for follow-up rewriting."""
+
+    role: Literal["user", "assistant"] | None = None
+    content: str | None = None
+    question: str | None = None
+    answer: str | None = None
+
+
 class QueryRequest(BaseModel):
     question: str = Field(min_length=1)
     course_code: str | None = "CS-COMP-ORG"
     document_id: str | None = None
     document_ids: list[str] | None = None
     top_k: int | None = Field(default=None, ge=1)
+    recent_turns: list[ConversationTurn] | None = None
 
     @field_validator("course_code")
     @classmethod
@@ -136,9 +148,11 @@ class QueryTimings(BaseModel):
     """
 
     retrieve_ms: float | None = None
+    query_rewrite_ms: float | None = None
     query_embedding_ms: float | None = None
     vector_search_ms: float | None = None
     keyword_search_ms: float | None = None
+    bm25_search_ms: float | None = None
     fusion_ms: float | None = None
     rerank_ms: float | None = None
     web_search_ms: float | None = None
@@ -150,9 +164,12 @@ class QueryTimings(BaseModel):
     candidate_k: int | None = None
     vector_candidates: int | None = None
     keyword_candidates: int | None = None
+    bm25_candidates: int | None = None
     fused_hits: int | None = None
     returned_hits: int | None = None
     keyword_scan_truncated: bool | None = None
+    cache_hit: bool | None = None
+    rerank_degraded: bool | None = None
 
 
 class QueryResponse(BaseModel):

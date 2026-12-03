@@ -7,11 +7,17 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
+from edurage.api.auth import (
+    AuthenticatedUser,
+    get_current_user_optional,
+    require_admin,
+)
 from edurage.api.deps import DocumentLifecycleService, get_document_lifecycle_service
 from edurage.api.schemas import DocumentDetailResponse, DocumentSummary
 from edurage.core.config import get_settings
 from edurage.db.engine import get_session_factory
 from edurage.db.repository import SqlAlchemyDocumentRepository
+from edurage.rag.timing import accepts_keyword_argument
 
 router = APIRouter()
 
@@ -33,8 +39,14 @@ def list_documents(
     service: Annotated[
         DocumentLifecycleService, Depends(get_document_lifecycle_service)
     ] = None,
+    user: Annotated[AuthenticatedUser | None, Depends(get_current_user_optional)] = None,
 ) -> list[DocumentSummary]:
-    return [DocumentSummary.model_validate(item) for item in service.list_documents(course_code)]
+    public_only = user is None or user.role != "admin"
+    if public_only and accepts_keyword_argument(service.list_documents, "public_only"):
+        items = service.list_documents(course_code, public_only=True)
+    else:
+        items = service.list_documents(course_code)
+    return [DocumentSummary.model_validate(item) for item in items]
 
 
 @router.get("/documents/{document_id}", response_model=DocumentDetailResponse)
@@ -43,8 +55,15 @@ def get_document_detail(
     repository: Annotated[
         SqlAlchemyDocumentRepository, Depends(get_document_repository)
     ] = None,
+    user: Annotated[AuthenticatedUser | None, Depends(get_current_user_optional)] = None,
 ) -> DocumentDetailResponse:
-    document = repository.get_document_detail(document_id)
+    public_only = user is None or user.role != "admin"
+    if public_only and accepts_keyword_argument(
+        repository.get_document_detail, "public_only"
+    ):
+        document = repository.get_document_detail(document_id, public_only=True)
+    else:
+        document = repository.get_document_detail(document_id)
     if document is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -59,6 +78,7 @@ def delete_document(
     service: Annotated[
         DocumentLifecycleService, Depends(get_document_lifecycle_service)
     ] = None,
+    _admin: Annotated[AuthenticatedUser | None, Depends(require_admin)] = None,
 ) -> dict[str, str]:
     try:
         service.delete_document(document_id)

@@ -176,6 +176,74 @@ async function parseResponse<T>(response: Response): Promise<T> {
   return body as T
 }
 
+const API_V1_BASE = `${(import.meta.env.BASE_URL || '/').replace(/\/$/, '')}/api/v1`
+const SESSION_STORAGE_KEY = 'edurage_client_session_id'
+const ADMIN_TOKEN_STORAGE_KEY = 'edurage_admin_token'
+let memorySessionId = ''
+let memoryAdminToken: string | null = null
+
+function createRandomSessionId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  return `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+export function getClientSessionId(): string {
+  try {
+    const existing = globalThis.localStorage?.getItem(SESSION_STORAGE_KEY)
+    if (existing && /^[A-Za-z0-9_-]{8,128}$/.test(existing)) {
+      memorySessionId = existing
+      return existing
+    }
+    const created = memorySessionId || createRandomSessionId()
+    memorySessionId = created
+    globalThis.localStorage?.setItem(SESSION_STORAGE_KEY, created)
+    return created
+  } catch {
+    if (!memorySessionId) memorySessionId = createRandomSessionId()
+    return memorySessionId
+  }
+}
+
+export function getAdminToken(): string | null {
+  try {
+    const stored = globalThis.localStorage?.getItem(ADMIN_TOKEN_STORAGE_KEY)
+    if (stored) {
+      memoryAdminToken = stored
+      return stored
+    }
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+  return memoryAdminToken
+}
+
+export function setAdminToken(token: string | null): void {
+  memoryAdminToken = token
+  try {
+    if (token) {
+      globalThis.localStorage?.setItem(ADMIN_TOKEN_STORAGE_KEY, token)
+    } else {
+      globalThis.localStorage?.removeItem(ADMIN_TOKEN_STORAGE_KEY)
+    }
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+}
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Session-ID': getClientSessionId(),
+    ...extra,
+  }
+  const token = getAdminToken()
+  if (token) {
+    headers.Authorization = `Bearer ${token}`
+  }
+  return headers
+}
+
 function responseRequestId(response: Response): string | null {
   return response.headers.get('X-Request-ID') ?? response.headers.get('x-request-id') ?? null
 }
@@ -187,15 +255,17 @@ function withRequestId<T extends object>(body: T, response: Response) {
 }
 
 export async function getCourses(signal?: AbortSignal) {
-  return parseResponse<CourseSummary[]>(await fetch('/api/v1/courses', { signal }))
+  return parseResponse<CourseSummary[]>(
+    await fetch(`${API_V1_BASE}/courses`, { headers: authHeaders(), signal }),
+  )
 }
 
 /** 新建课程；409 时后端返回 `course_exists`。 */
 export async function createCourse(body: CreateCourseBody, signal?: AbortSignal) {
   return parseResponse<CourseSummary>(
-    await fetch('/api/v1/courses', {
+    await fetch(`${API_V1_BASE}/courses`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
       signal,
     }),
@@ -208,8 +278,9 @@ export async function createCourse(body: CreateCourseBody, signal?: AbortSignal)
  */
 export async function deleteCourse(code: string, opts: { force?: boolean } = {}) {
   const query = opts.force ? '?force=true' : ''
-  const response = await fetch(`/api/v1/courses/${encodeURIComponent(code)}${query}`, {
+  const response = await fetch(`${API_V1_BASE}/courses/${encodeURIComponent(code)}${query}`, {
     method: 'DELETE',
+    headers: authHeaders(),
   })
   if (response.ok) return
   const body = await response.json().catch(() => ({}))
@@ -224,7 +295,9 @@ export async function deleteCourse(code: string, opts: { force?: boolean } = {})
 
 export async function getDocuments(courseCode: string, signal?: AbortSignal) {
   const query = courseCode ? `?course_code=${encodeURIComponent(courseCode)}` : ''
-  return parseResponse<DocumentSummary[]>(await fetch(`/api/v1/documents${query}`, { signal }))
+  return parseResponse<DocumentSummary[]>(
+    await fetch(`${API_V1_BASE}/documents${query}`, { headers: authHeaders(), signal }),
+  )
 }
 
 /** 上传文档（异步）：后端立即返回 202，进度通过 getDocument 轮询。 */
@@ -232,21 +305,32 @@ export async function uploadDocument(file: File, courseCode: string, signal?: Ab
   const form = new FormData()
   form.append('file', file)
   form.append('course_code', courseCode)
-  const response = await fetch('/api/v1/upload', { method: 'POST', body: form, signal })
+  const response = await fetch(`${API_V1_BASE}/upload`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: form,
+    signal,
+  })
   const body = await parseResponse<UploadResponse>(response)
   return withRequestId(body, response)
 }
 
 /** 文档解析/分块/向量化进度。 */
 export async function getDocument(documentId: string, signal?: AbortSignal) {
-  const response = await fetch(`/api/v1/documents/${encodeURIComponent(documentId)}`, { signal })
+  const response = await fetch(`${API_V1_BASE}/documents/${encodeURIComponent(documentId)}`, {
+    headers: authHeaders(),
+    signal,
+  })
   const body = await parseResponse<DocumentDetail>(response)
   return withRequestId(body, response)
 }
 
 export async function deleteDocument(documentId: string) {
   return parseResponse<{ document_id: string; status: string }>(
-    await fetch(`/api/v1/documents/${encodeURIComponent(documentId)}`, { method: 'DELETE' }),
+    await fetch(`${API_V1_BASE}/documents/${encodeURIComponent(documentId)}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    }),
   )
 }
 
@@ -263,9 +347,9 @@ export interface QueryPayload {
 
 export async function askQuestion(body: QueryPayload, signal?: AbortSignal) {
   return parseResponse<QueryResponse>(
-    await fetch('/api/v1/query', {
+    await fetch(`${API_V1_BASE}/query`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
       signal,
     }),
@@ -439,9 +523,9 @@ export async function askQuestionStream(
   handlers: QueryStreamHandlers = {},
   signal?: AbortSignal,
 ): Promise<QueryResponse> {
-  const response = await fetch('/api/v1/query/stream', {
+  const response = await fetch(`${API_V1_BASE}/query/stream`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    headers: authHeaders({ 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
     body: JSON.stringify(body),
     signal,
   })
@@ -595,14 +679,92 @@ export async function askQuestionStream(
   }
 }
 
+export interface AuthUser {
+  id: string
+  username: string
+  role: string
+}
+
+export interface ShowcasePrompt {
+  tag: string
+  title: string
+  question: string
+  course_code?: string | null
+}
+
+export async function getShowcasePrompts(
+  courseCode?: string,
+  signal?: AbortSignal,
+): Promise<ShowcasePrompt[]> {
+  try {
+    const query = courseCode?.trim()
+      ? `?course_code=${encodeURIComponent(courseCode.trim())}`
+      : ''
+    const response = await fetch(`${API_V1_BASE}/showcase${query}`, {
+      headers: authHeaders(),
+      signal,
+    })
+    if (!response.ok) return []
+    const body = (await response.json()) as { prompts?: ShowcasePrompt[] }
+    return Array.isArray(body?.prompts) ? body.prompts : []
+  } catch {
+    return []
+  }
+}
+
+export interface AuthStatus {
+  authenticated: boolean
+  auth_required: boolean
+  user: AuthUser | null
+}
+
+export interface LoginResponse {
+  access_token: string
+  token_type: string
+  user: AuthUser
+}
+
+export async function getAuthStatus(signal?: AbortSignal): Promise<AuthStatus> {
+  try {
+    const response = await fetch(`${API_V1_BASE}/auth/me`, { headers: authHeaders(), signal })
+    if (!response.ok) {
+      if (response.status === 401) {
+        setAdminToken(null)
+      }
+      return { authenticated: false, auth_required: false, user: null }
+    }
+    return (await response.json()) as AuthStatus
+  } catch {
+    return { authenticated: false, auth_required: false, user: null }
+  }
+}
+
+export async function loginAdmin(username: string, password: string): Promise<LoginResponse> {
+  const data = await parseResponse<LoginResponse>(
+    await fetch(`${API_V1_BASE}/auth/login`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ username, password }),
+    }),
+  )
+  setAdminToken(data.access_token)
+  return data
+}
+
+export function logoutAdmin(): void {
+  setAdminToken(null)
+}
+
 /** 最近问答记录（后端按 created_at 倒序返回，默认最多 20 条）。 */
 export async function getHistory(limit = 20, signal?: AbortSignal) {
   const query = limit > 0 ? `?limit=${encodeURIComponent(String(limit))}` : ''
-  return parseResponse<HistoryItem[]>(await fetch(`/api/v1/history${query}`, { signal }))
+  return parseResponse<HistoryItem[]>(
+    await fetch(`${API_V1_BASE}/history${query}`, { headers: authHeaders(), signal }),
+  )
 }
 
 export async function getOcrHealth(signal?: AbortSignal) {
-  const response = await fetch('/api/v1/health/ocr', { signal })
+  const response = await fetch(`${API_V1_BASE}/health/ocr`, { signal })
   const body = await response.json().catch(() => ({}))
   if (response.status === 503 && body?.status) return body as OcrHealth
   if (!response.ok) {

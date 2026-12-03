@@ -27,8 +27,8 @@ from edurage.ingest.document_parser import (
 from edurage.ingest.embedder import Embedder, OpenAIEmbedder
 from edurage.ingest.ocr import OCRProvider, build_ocr_provider
 from edurage.ingest.structured_chunker import structured_chunk_pages
-from edurage.storage.minio_client import get_minio_client
-from edurage.vector.qdrant_client import get_qdrant_client
+from edurage.storage.factory import create_storage_backend
+from edurage.vector.qdrant_client import ensure_payload_indexes, get_qdrant_client
 
 COLLECTION_NAME = "edurage_chunks"
 CONTENT_TYPES = {
@@ -166,6 +166,7 @@ class IngestIndexer:
         *,
         original_filename: str | None = None,
         document_id: str | None = None,
+        skip_object_put: bool = False,
     ) -> dict[str, Any]:
         """Parse, chunk, embed, and persist a PDF, compensating partial writes on error."""
 
@@ -175,6 +176,7 @@ class IngestIndexer:
             expected_file_type="pdf",
             original_filename=original_filename,
             document_id=document_id,
+            skip_object_put=skip_object_put,
         )
 
     def ingest_pptx(
@@ -184,6 +186,7 @@ class IngestIndexer:
         *,
         original_filename: str | None = None,
         document_id: str | None = None,
+        skip_object_put: bool = False,
     ) -> dict[str, Any]:
         """Parse, chunk, embed, and persist a PPTX deck."""
 
@@ -193,6 +196,7 @@ class IngestIndexer:
             expected_file_type="pptx",
             original_filename=original_filename,
             document_id=document_id,
+            skip_object_put=skip_object_put,
         )
 
     def ingest_document(
@@ -202,6 +206,7 @@ class IngestIndexer:
         *,
         original_filename: str | None = None,
         document_id: str | None = None,
+        skip_object_put: bool = False,
     ) -> dict[str, Any]:
         """Parse, chunk, embed, and persist a supported document."""
 
@@ -211,6 +216,7 @@ class IngestIndexer:
             expected_file_type=None,
             original_filename=original_filename,
             document_id=document_id,
+            skip_object_put=skip_object_put,
         )
 
     def _ingest_document(
@@ -221,6 +227,7 @@ class IngestIndexer:
         expected_file_type: str | None,
         original_filename: str | None,
         document_id: str | None = None,
+        skip_object_put: bool = False,
     ) -> dict[str, Any]:
         document_path = Path(path)
         filename = (
@@ -324,12 +331,13 @@ class IngestIndexer:
         point_ids: list[str] = []
 
         try:
-            self.object_store.put(
-                object_key,
-                document_path.read_bytes(),
-                CONTENT_TYPES[file_type],
-            )
-            object_written = True
+            if not skip_object_put:
+                self.object_store.put(
+                    object_key,
+                    document_path.read_bytes(),
+                    CONTENT_TYPES[file_type],
+                )
+                object_written = True
             self.vector_store.ensure_collection(
                 self.collection_name,
                 self.settings.embedding_dim,
@@ -495,15 +503,15 @@ class QdrantVectorStore:
         self.client = client
 
     def ensure_collection(self, collection_name: str, vector_size: int) -> None:
-        if self.client.collection_exists(collection_name):
-            return
-        self.client.create_collection(
-            collection_name=collection_name,
-            vectors_config=qdrant_models.VectorParams(
-                size=vector_size,
-                distance=qdrant_models.Distance.COSINE,
-            ),
-        )
+        if not self.client.collection_exists(collection_name):
+            self.client.create_collection(
+                collection_name=collection_name,
+                vectors_config=qdrant_models.VectorParams(
+                    size=vector_size,
+                    distance=qdrant_models.Distance.COSINE,
+                ),
+            )
+        ensure_payload_indexes(self.client, collection_name)
 
     def upsert(
         self, collection_name: str, points: Sequence[Mapping[str, Any]]
@@ -627,9 +635,7 @@ class SqlAlchemyDocumentRepository:
 
     def delete_document(self, document_id: str) -> None:
         with self.session_factory.begin() as session:
-            document = session.get(Document, uuid.UUID(document_id))
-            if document is not None:
-                session.delete(document)
+            document_repository.delete_document(session, uuid.UUID(document_id))
 
 
 class MinioObjectStore:
@@ -655,14 +661,14 @@ class MinioObjectStore:
 
 
 def create_default_indexer(settings: Settings | None = None) -> IngestIndexer:
-    """Build the service-backed ingestion indexer from ED-01 datastore settings."""
+    """Build the service-backed ingestion indexer from configured datastore settings."""
 
     settings = settings or get_settings()
     return IngestIndexer(
         embedder=OpenAIEmbedder(settings=settings),
         vector_store=QdrantVectorStore(get_qdrant_client(settings)),
         repository=SqlAlchemyDocumentRepository(get_session_factory(settings)),
-        object_store=MinioObjectStore(get_minio_client(settings), settings),
+        object_store=create_storage_backend(settings),
         settings=settings,
     )
 

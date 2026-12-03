@@ -3,7 +3,14 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import App from './App'
 import AnswerMarkdown, { sanitizeAnswerText } from './components/AnswerMarkdown'
-import type { CourseSummary, DocumentDetail, DocumentSummary, HistoryItem } from './api'
+import {
+  getClientSessionId,
+  setAdminToken,
+  type CourseSummary,
+  type DocumentDetail,
+  type DocumentSummary,
+  type HistoryItem,
+} from './api'
 
 /* -------------------------------------------------------------------------- */
 /*  测试数据                                                                   */
@@ -1452,5 +1459,129 @@ describe('AnswerMarkdown', () => {
 
     render(<AnswerMarkdown content={'前\u0000后'} />)
     expect(screen.getByText('前 后')).toBeInTheDocument()
+  })
+})
+
+describe('M2 访客会话隔离与管理员登录门控', () => {
+  it('持久化生成 client_session_id 并在请求头携带 X-Session-ID', async () => {
+    setAdminToken(null)
+    const first = getClientSessionId()
+    const second = getClientSessionId()
+    expect(first.length).toBeGreaterThanOrEqual(8)
+    expect(second).toBe(first)
+
+    const recordedHeaders: HeadersInit[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.headers) recordedHeaders.push(init.headers)
+        const url = String(_input)
+        if (url.includes('/health/ocr')) return json({ status: 'ok', engine: 'tesseract' })
+        if (url.includes('/courses')) return json(COURSES)
+        if (url.includes('/documents')) return json([])
+        if (url.includes('/history')) return json([])
+        if (url.includes('/auth/me')) {
+          return json({ authenticated: false, auth_required: false, user: null })
+        }
+        return json({})
+      }),
+    )
+
+    render(<App />)
+    await waitFor(() => expect(recordedHeaders.length).toBeGreaterThanOrEqual(2))
+    const hasSessionHeader = recordedHeaders.some(
+      (hdrs) => (hdrs as Record<string, string>)['X-Session-ID'] === first,
+    )
+    expect(hasSessionHeader).toBe(true)
+  })
+
+  it('AUTH_REQUIRED=true 且未登录时展示访客只读提示并支持管理员登录解锁上传', async () => {
+    setAdminToken(null)
+    const user = userEvent.setup()
+    let loggedIn = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.includes('/auth/me')) {
+          return json({ authenticated: false, auth_required: true, user: null })
+        }
+        if (url.includes('/auth/login')) {
+          loggedIn = true
+          return json({
+            access_token: 'jwt-test-token',
+            token_type: 'bearer',
+            user: { id: 'u-1', username: 'admin', role: 'admin' },
+          })
+        }
+        if (url.includes('/health/ocr')) return json({ status: 'ok', engine: 'tesseract' })
+        if (url.includes('/courses')) {
+          if (loggedIn) {
+            expect((init?.headers as Record<string, string>)?.Authorization).toBe(
+              'Bearer jwt-test-token',
+            )
+          }
+          return json(COURSES)
+        }
+        if (url.includes('/documents')) return json([])
+        if (url.includes('/history')) return json([])
+        return json({})
+      }),
+    )
+
+    render(<App />)
+    expect(await screen.findByText('公开访客只读模式')).toBeInTheDocument()
+    const loginToggle = screen.getByTestId('admin-login-toggle')
+    await user.click(loginToggle)
+    await user.type(screen.getByLabelText('管理员密码'), 'secret-pass')
+    await user.click(screen.getByRole('button', { name: '登录' }))
+
+    expect(await screen.findByTestId('admin-logout-btn')).toHaveTextContent('退出 (admin)')
+    expect(screen.queryByText('公开访客只读模式')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '上传并建立索引' })).toBeInTheDocument()
+    setAdminToken(null)
+  })
+
+  it('3 秒体验：展示示例问题卡片，点击后一键发起问答', async () => {
+    setAdminToken(null)
+    const user = userEvent.setup()
+    let submittedQuestion = ''
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.includes('/health/ocr')) return json({ status: 'ok', engine: 'tesseract' })
+        if (url.includes('/auth/me')) return json({ authenticated: false, auth_required: false, user: null })
+        if (url.includes('/courses')) return json(COURSES)
+        if (url.includes('/documents')) return json([])
+        if (url.includes('/history')) return json([])
+        if (url.includes('/showcase')) {
+          return json({
+            prompts: [
+              {
+                tag: 'LaTeX 公式',
+                title: 'Cache 平均访存时间',
+                question: '请用 LaTeX 写出 Cache 平均访存时间 AMAT 公式。',
+              },
+            ],
+          })
+        }
+        if (url.includes('/query/stream')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { question: string }
+          submittedQuestion = body.question
+          return sseResponse(defaultStreamBody())
+        }
+        return json({})
+      }),
+    )
+
+    render(<App />)
+    const card = await screen.findByRole('button', { name: /Cache 平均访存时间/ })
+    await user.click(card)
+
+    await waitFor(() =>
+      expect(submittedQuestion).toBe('请用 LaTeX 写出 Cache 平均访存时间 AMAT 公式。'),
+    )
+    expect(await screen.findByText('重点')).toBeInTheDocument()
   })
 })

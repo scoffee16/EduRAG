@@ -14,10 +14,16 @@ dist/
 venv/
 env/
 
-# Local configuration
+# Local configuration and temporary deploy artifacts
 .env
 .env.*
 !.env.example
+!.env.prod.example
+.env.prod
+edurag-api.tar
+edurag-dist.tar.gz
+deploy-web.ps1
+jieba.cache
 
 # Application data
 data/

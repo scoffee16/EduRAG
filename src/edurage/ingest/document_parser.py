@@ -76,6 +76,7 @@ def parse_document(
                 ocr_min_text_chars=settings.ocr_min_text_chars,
                 ocr_min_image_ratio=settings.ocr_min_image_ratio,
                 ocr_language=settings.ocr_language,
+                ocr_max_pages=settings.ocr_max_pages,
                 figure_describer=build_figure_describer(settings),
                 figure_min_image_ratio=settings.vlm_figure_min_image_ratio,
                 figure_max_text_chars=settings.vlm_figure_max_text_chars,

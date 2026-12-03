@@ -1,0 +1,294 @@
+name: Deploy to Tokyo VPS
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+      - "LICENSE"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Deployment target (auto / frontend / backend / both)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - frontend
+          - backend
+          - both
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_frontend: ${{ steps.detect.outputs.deploy_frontend }}
+      deploy_backend: ${{ steps.detect.outputs.deploy_backend }}
+      short_sha: ${{ steps.detect.outputs.short_sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed targets
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short=7 "$GITHUB_SHA")"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+
+          deploy_frontend=false
+          deploy_backend=false
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            target="${{ github.event.inputs.target }}"
+            case "$target" in
+              frontend)
+                deploy_frontend=true
+                ;;
+              backend)
+                deploy_backend=true
+                ;;
+              both)
+                deploy_frontend=true
+                deploy_backend=true
+                ;;
+              auto)
+                if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+                  changed="$(git diff --name-only HEAD~1 "$GITHUB_SHA")"
+                  if echo "$changed" | grep -Eq '^frontend/'; then
+                    deploy_frontend=true
+                  fi
+                  if echo "$changed" | grep -Eq '^(src/|pyproject\.toml$|docker/Dockerfile$|scripts/)'; then
+                    deploy_backend=true
+                  fi
+                else
+                  deploy_frontend=true
+                  deploy_backend=true
+                fi
+                ;;
+            esac
+          else
+            before="${{ github.event.before }}"
+            if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+              deploy_frontend=true
+              deploy_backend=true
+            else
+              changed="$(git diff --name-only "$before" "$GITHUB_SHA")"
+              if echo "$changed" | grep -Eq '^frontend/'; then
+                deploy_frontend=true
+              fi
+              if echo "$changed" | grep -Eq '^(src/|pyproject\.toml$|docker/Dockerfile$|scripts/)'; then
+                deploy_backend=true
+              fi
+            fi
+          fi
+
+          echo "deploy_frontend=${deploy_frontend}" >> "$GITHUB_OUTPUT"
+          echo "deploy_backend=${deploy_backend}" >> "$GITHUB_OUTPUT"
+          echo "Detected targets: frontend=${deploy_frontend}, backend=${deploy_backend}, short_sha=${short_sha}"
+
+      - name: Set up Node.js
+        if: steps.detect.outputs.deploy_frontend == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Run frontend test & subpath build gate
+        if: steps.detect.outputs.deploy_frontend == 'true'
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test -- --run
+          npm run build -- --base=/app/edurag/
+
+      - name: Set up Python
+        if: steps.detect.outputs.deploy_backend == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run backend lint & pytest gate
+        if: steps.detect.outputs.deploy_backend == 'true'
+        run: |
+          python -m pip install -e ".[dev]"
+          python -m ruff check .
+          python -m pytest -q
+
+  deploy-frontend:
+    needs: gate
+    if: needs.gate.outputs.deploy_frontend == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend bundle for /app/edurag/
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build -- --base=/app/edurag/
+
+      - name: Guard against root-path API bundle
+        run: |
+          set -euo pipefail
+          test -f frontend/dist/index.html
+          if ! grep -q '/app/edurag/assets/' frontend/dist/index.html; then
+            echo "ERROR: frontend/dist/index.html is missing '/app/edurag/assets/' subpath prefix." >&2
+            exit 1
+          fi
+          if ! grep -q '"/app/edurag/"' frontend/dist/assets/*.js || ! grep -q '/api/v1' frontend/dist/assets/*.js; then
+            echo "ERROR: Built JS bundle is missing '/app/edurag/' BASE_URL or '/api/v1' prefix." >&2
+            exit 1
+          fi
+          tar -czf "${RUNNER_TEMP}/edurag-dist.tar.gz" -C frontend/dist .
+
+      - name: Upload and atomically swap frontend on VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          set -euo pipefail
+          port="${VPS_PORT:-22}"
+          key_path="${RUNNER_TEMP}/vps_deploy_key"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key_path"
+          chmod 600 "$key_path"
+
+          scp -i "$key_path" -P "$port" -o StrictHostKeyChecking=accept-new \
+            "${RUNNER_TEMP}/edurag-dist.tar.gz" "${VPS_USER}@${VPS_HOST}:/tmp/edurag-dist.tar.gz"
+
+          ssh -i "$key_path" -p "$port" -o StrictHostKeyChecking=accept-new "${VPS_USER}@${VPS_HOST}" 'bash -s' <<'EOF'
+          set -euo pipefail
+          rm -rf /var/www/edurag.new /var/www/edurag.old
+          mkdir -p /var/www/edurag.new
+          tar -xzf /tmp/edurag-dist.tar.gz -C /var/www/edurag.new
+          test -f /var/www/edurag.new/index.html
+          if [ -d /var/www/edurag ]; then
+            mv /var/www/edurag /var/www/edurag.old
+          fi
+          if ! mv /var/www/edurag.new /var/www/edurag; then
+            [ -d /var/www/edurag.old ] && mv /var/www/edurag.old /var/www/edurag || true
+            exit 1
+          fi
+          rm -rf /var/www/edurag.old /tmp/edurag-dist.tar.gz
+          EOF
+
+      - name: Clean up runner SSH key
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/vps_deploy_key" "${RUNNER_TEMP}/edurag-dist.tar.gz"
+
+  deploy-backend:
+    needs: gate
+    if: needs.gate.outputs.deploy_backend == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase GHCR image repository
+        id: meta
+        run: |
+          repo_owner="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${repo_owner}/edurag-api" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push linux/amd64 backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:prod
+            ${{ steps.meta.outputs.image }}:sha-${{ needs.gate.outputs.short_sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Roll out api and worker on VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          port="${VPS_PORT:-22}"
+          key_path="${RUNNER_TEMP}/vps_deploy_key"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key_path"
+          chmod 600 "$key_path"
+
+          remote_cmd=$(cat <<EOF
+          set -euo pipefail
+          docker login ghcr.io -u "${GHCR_ACTOR}" --password-stdin
+          cd /opt/apps/edurag
+          docker compose --env-file .env.prod -f docker-compose.vps.yml pull api worker
+          docker compose --env-file .env.prod -f docker-compose.vps.yml up -d --no-build api worker
+          ready=0
+          for i in \$(seq 1 30); do
+            if curl -sf http://127.0.0.1:8002/api/v1/health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "\$ready" -ne 1 ]; then
+            echo "ERROR: api healthcheck timed out after 60s" >&2
+            docker logs --tail=50 edurag-api 2>/dev/null || docker compose --env-file .env.prod -f docker-compose.vps.yml logs --tail=50 api
+            exit 1
+          fi
+          docker image prune -f
+          EOF
+          )
+
+          escaped_cmd="$(printf '%q' "$remote_cmd")"
+          printf '%s' "$GHCR_TOKEN" | ssh -i "$key_path" -p "$port" -o StrictHostKeyChecking=accept-new \
+            "${VPS_USER}@${VPS_HOST}" "bash -c ${escaped_cmd}"
+
+      - name: Log out GHCR on VPS and clean runner SSH key
+        if: always()
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          port="${VPS_PORT:-22}"
+          key_path="${RUNNER_TEMP}/vps_deploy_key"
+          if [ -f "$key_path" ] && [ -n "${VPS_HOST:-}" ] && [ -n "${VPS_USER:-}" ]; then
+            ssh -i "$key_path" -p "$port" -o StrictHostKeyChecking=accept-new \
+              "${VPS_USER}@${VPS_HOST}" "docker logout ghcr.io >/dev/null 2>&1 || true" || true
+          fi
+          rm -f "$key_path"

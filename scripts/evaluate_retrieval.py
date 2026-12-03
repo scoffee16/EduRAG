@@ -13,7 +13,13 @@ from typing import Any
 # Keep the command reproducible without requiring an editable install.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from edurage.rag.hybrid_retriever import HybridRetriever, LocalKeywordRetriever
+from edurage.rag.bm25_retriever import Bm25KeywordRetriever
+from edurage.rag.hybrid_retriever import (
+    DeterministicReranker,
+    HybridRetriever,
+    LocalKeywordRetriever,
+)
+from edurage.rag.reranker import VectorFallbackReranker
 from tests.fixtures.retrieval_golden import COURSE_CODE, GOLDEN_QUESTIONS, golden_chunks
 
 
@@ -57,15 +63,32 @@ def _metrics() -> dict[str, float]:
     }
 
 
-def evaluate(*, independent_keywords: bool) -> dict[str, Any]:
+def evaluate(
+    *,
+    independent_keywords: bool,
+    use_bm25: bool = False,
+    reranker: Any | None = None,
+) -> dict[str, Any]:
     chunks = golden_chunks()
     vector = FixtureVectorRetriever(chunks, limit=5)
-    keyword = (
-        LocalKeywordRetriever(FixtureKeywordSource(chunks), scan_limit=2000)
-        if independent_keywords
-        else LocalKeywordRetriever()
-    )
-    retriever = HybridRetriever(vector, keyword, candidate_k=5)
+    source = FixtureKeywordSource(chunks)
+    if use_bm25:
+        keyword: Any = Bm25KeywordRetriever(source, scan_limit=2000, default_top_k=10)
+        retriever = HybridRetriever(
+            vector,
+            keyword,
+            reranker=reranker or VectorFallbackReranker(),
+            candidate_k=20,
+            keyword_top_k=10,
+            fusion_mode="union",
+        )
+    else:
+        keyword = (
+            LocalKeywordRetriever(source, scan_limit=2000)
+            if independent_keywords
+            else LocalKeywordRetriever()
+        )
+        retriever = HybridRetriever(vector, keyword, candidate_k=5, reranker=reranker)
     rows: list[dict[str, Any]] = []
     recalls: list[float] = []
     mrrs: list[float] = []
@@ -88,18 +111,33 @@ def evaluate(*, independent_keywords: bool) -> dict[str, Any]:
         mrr=sum(mrrs) / len(mrrs),
         citation_page_accuracy=sum(citation_accuracies) / len(citation_accuracies),
     )
-    return {"independent_keywords": independent_keywords, "metrics": base, "queries": rows}
+    return {
+        "independent_keywords": independent_keywords,
+        "use_bm25": use_bm25,
+        "metrics": base,
+        "queries": rows,
+    }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("baseline", "after", "both"), default="both")
+    parser.add_argument(
+        "--mode",
+        choices=("baseline", "after", "bm25_rerank", "both", "all"),
+        default="both",
+    )
     args = parser.parse_args()
     reports = {}
-    if args.mode in ("baseline", "both"):
+    if args.mode in ("baseline", "both", "all"):
         reports["baseline"] = evaluate(independent_keywords=False)
-    if args.mode in ("after", "both"):
+    if args.mode in ("after", "both", "all"):
         reports["after"] = evaluate(independent_keywords=True)
+    if args.mode in ("bm25_rerank", "all"):
+        reports["bm25_rerank"] = evaluate(
+            independent_keywords=True,
+            use_bm25=True,
+            reranker=DeterministicReranker(),
+        )
     print(json.dumps(reports, ensure_ascii=False, indent=2, sort_keys=True))
 
 

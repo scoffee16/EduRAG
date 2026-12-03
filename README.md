@@ -20,17 +20,17 @@ EduRAG 是一个**可自托管的课程级 RAG 问答系统**：把 PDF / PPTX /
 
 ## 特性
 
-- **课程域隔离**：资料按课程归属，提问可限定课程或若干文档。
-- **混合检索**：Qdrant 向量召回 + 关键词打分（标识符 / 中文 n-gram），加权 RRF 融合后确定性重排。
+- **课程域隔离与访客会话隔离**：资料按课程归属与可见性（`public` / `private`）隔离；公网访客通过 `X-Session-ID` 隔离各自历史记录，写操作受管理员 JWT（Fail-Closed）保护。
+- **混合检索 + 云端精排**：Qdrant 稠密召回（Top 20）与课程域 LRU 缓存的 `bm25s + jieba` 稀疏召回（Top 10）做去重并集后交由 DashScope `qwen3-rerank` 精排；精排关闭、超时或异常时优雅降级为纯向量排序。
 - **可核验引用**：按「文档 + 页码 / 幻灯片 / 章节」去重，附原文片段、模态、OCR 与图注来源信息。
-- **结构感知解析**：PDF / PPTX / DOCX 按页、幻灯片、标题层级解析；扫描版 PDF 可选择开启 Tesseract OCR。
+- **结构感知解析**：PDF / PPTX / DOCX 按页、幻灯片、标题层级解析；扫描版 PDF 可选择开启 Tesseract OCR（受 `EDURAGE_OCR_MAX_PAGES` 上限保护）。
 - **上传即图结构识别**：图片占比高、文本少的 PDF 页面（流程图 / 思维导图 / 图表 / 表格截图）在上传解析时交给多模态模型，生成结构化描述并作为独立 `figure` 块参与检索与引用；由 `EDURAGE_VLM_ENABLED` 控制（课件场景建议开启，`.env.example` 默认关闭以免新环境产生付费调用）。
-- **流式回答 + 分段耗时**：SSE 逐 token 返回，前端边收边渲染；`timings` 返回检索 / 首字 / 生成各阶段耗时并写入查询历史。
+- **流式回答 + 分段耗时 + 断连取消**：SSE 逐 token 返回，前端边收边渲染；客户端断开连接时主动关闭上游 LLM 流；`timings` 返回检索 / 首字 / 生成各阶段耗时。
+- **查询缓存与追问改写**：基于 PostgreSQL `query_cache` 按 `(course_id, course_version, normalized_query)` 缓存干净命中回答，文档变更自动递增版本失效；支持基于 `recent_turns` 的轻量追问改写。
 - **证据上下文预算**：注入 Prompt 的片段按相关性前缀受字符预算约束，超出预算的命中记入 `dropped_hits`。
-- **异步导入**：上传立即返回 `202`，前端轮询展示 `parse → chunk → embed → store` 进度。
-- **来源分层**：课程资料 / 网页搜索 / 模型通用知识，回答中固定标注。
-- **完整生命周期**：文档与课程的创建、删除与级联清理，查询历史持久化。
-- **开箱即用**：Docker Compose 一键启动 API、PostgreSQL、Qdrant 与 MinIO。
+- **异步持久化队列与存储解耦**：支持进程内 `BackgroundTasks`（本地开发）与 PostgreSQL `ingest_jobs`（`SKIP LOCKED` + 独立优雅停机 `worker`）切换；对象存储抽象支持 `local` 共享卷、阿里云 OSS 东京区（`oss-ap-northeast-1`）与 `minio`。
+- **防刷与预算熔断**：内置有限内存按 IP 滑动窗口限流（10k IP LRU）、登录接口独立防爆破限流与 PostgreSQL `daily_usage` 每日请求/Token 预算熔断（缓存命中免扣 Token）。
+- **生产级 2C2G 部署编排**：提供 `docker-compose.prod.yml`（Caddy 自动 HTTPS + 无缓冲 SSE 反代 + 450MB 调优 Postgres + API + Worker）与“3 秒体验”一键示例问题卡片。
 
 ## 架构
 
@@ -64,7 +64,7 @@ npm run dev                    # 源码见 https://github.com/scoffee16/EduRAG/t
 
 ## 配置
 
-运行时配置全部通过 `EDURAGE_*` 环境变量提供，共 52 项，完整清单见 [.env.example](.env.example)。最常改的几项：
+运行时配置全部通过 `EDURAGE_*` 环境变量提供，共 90 项，完整清单见 [.env.example](.env.example)；面向 2C2G 东京 VPS 生产的环境变量模板见 [.env.prod.example](.env.prod.example) 与 [docs/deployment-prod.md](docs/deployment-prod.md)。最常改的几项：
 
 | 变量 | 说明 |
 | --- | --- |
@@ -82,7 +82,8 @@ npm run dev                    # 源码见 https://github.com/scoffee16/EduRAG/t
 
 接口统一以 `/api/v1` 为前缀，错误响应为 `{"error":{"code","message"},"request_id"}`：
 
-- `POST /upload` 上传课件（异步）、`GET /documents` / `GET /documents/{id}` / `DELETE /documents/{id}` 文档管理与解析进度
+- `POST /auth/login` / `GET /auth/me` 管理员 JWT 登录与鉴权状态检查；`GET /showcase` 获取“3 秒体验”一键示例提问卡片
+- `POST /upload` 上传课件（异步，支持入队 `ingest_jobs`）、`GET /documents` / `GET /documents/{id}` / `DELETE /documents/{id}` 文档管理与解析进度
 - `POST /query` 课程范围内问答（JSON，返回分段 `timings`）
 - `POST /query/stream` 同一请求体的 SSE 流式问答（`meta` / `token` / `done` / `error` 事件）
 - `GET /history` 查询历史（含每条记录的 `timings` 快照）
@@ -95,39 +96,39 @@ npm run dev                    # 源码见 https://github.com/scoffee16/EduRAG/t
 
 ```powershell
 python -m pip install -e ".[dev]"
-python -m pytest -q                  # 395 项后端测试（离线、无网络）
+python -m pytest -q                  # 后端离线测试套件（无网络）
 python -m ruff check .
-cd frontend; npm install; npm test   # 37 项前端测试
+cd frontend; npm install; npm test   # 前端单元测试
 ```
 
-检索评估有两层：**离线融合回归**（8 题 golden set，确定性、不调外部 API）与**真实课件评测**（40 题、标注 gold page，调用真实 embedding/LLM）：
+检索评估有两层：**离线融合回归**（8 题 golden set，确定性、不调外部 API）与**真实课件评测**（40 题、标注 gold page，调用真实 embedding/rerank/LLM）：
 
 ```powershell
 python -m scripts.evaluate_retrieval --mode both      # 离线：Recall@5 0.625 → 1.000，MRR 0.531 → 0.906
-python -m scripts.evaluate_courseware --mode both     # 真实语料：向量-only vs 混合检索对照
+python -m scripts.evaluate_courseware --mode all      # 真实语料：纯向量 vs BM25 + qwen3-rerank 对照
 python -m scripts.evaluate_answers --limit 20         # 生成层：faithfulness / 引用覆盖率（LLM judge）
 python -m scripts.evaluate_figures --mode both        # VLM 图表：figure_recall@5 / figure 页准确率
 ```
 
-真实课件评测当前结果（40 题，page-level gold）：纯向量 Recall@5 `0.975`、MRR `0.724`；混合检索 Recall@5 `0.750`、MRR `0.652`——**这是一个如实的负结果**：OCR 课件页上关键词/RRF/确定性重排没有超过纯向量，原因与后续改进方向记录在 [docs/ed-04-evaluation.md](docs/ed-04-evaluation.md)。生成层（20 题、189 条论断）：faithfulness `0.853`、引用覆盖率 `0.720`。VLM 图表离线 fixture（10 页）：`figure_recall@5` 0 → 1.0，图表页准确率 0 → 1.0；另用 `qwen3-vl-plus` 在 75 页真实课件上验证：75 页 → 91 个 chunk，其中 5 个 figure 块，第 7 页流程图问题 top-1 命中并引用 page 7（见 [docs/ed-04-ingest.md](docs/ed-04-ingest.md)）。
+真实课件评测结果（40 题，page-level gold，Qdrant Cloud 首尔 `ap-northeast-2` + DashScope `qwen3-rerank`）：**纯向量 Recall@5 `0.9750`、MRR `0.7238`；启用 `bm25s + jieba` 与 `qwen3-rerank` 后 Recall@5 保持 `0.9750`，MRR 显著提升至 `0.9437`**（消除了早期简单 n-gram + RRF 带来的检索回退，详细演化见 [docs/ed-04-evaluation.md](docs/ed-04-evaluation.md)）。生成层（20 题、189 条论断）：faithfulness `0.853`、引用覆盖率 `0.720`。VLM 图表离线 fixture（10 页）：`figure_recall@5` 0 → 1.0，图表页准确率 0 → 1.0；另用 `qwen3-vl-plus` 在 75 页真实课件上验证：75 页 → 91 个 chunk，其中 5 个 figure 块，第 7 页流程图问题 top-1 命中并引用 page 7（见 [docs/ed-04-ingest.md](docs/ed-04-ingest.md)）。
 
 性能方面，真实问答链路的检索 P50 约 179 ms / P95 约 230 ms，首字约 1.0 s、端到端约 1.9 s，其中 LLM 生成占约 85%——详见 [docs/ed-05-performance.md](docs/ed-05-performance.md)，可用 `python -m scripts.benchmark_retrieval` 复现。
 
-CI 包含 Python 3.11 / 3.12 / 3.13 后端测试、前端构建与测试、`docker compose config` 校验。
+CI 包含 Python 3.11 / 3.12 / 3.13 后端测试、前端构建与测试、`docker compose config` 与 `docker compose -f docker-compose.prod.yml config` 静态校验。
 
 ## 已知限制
 
-- **仅适用于单机 / 受信内网**：没有账号、鉴权、CORS 与 TLS；Compose 默认数据库 / MinIO 凭据仅用于本地开发，生产部署前必须更换。
+- **本地 Compose 默认配置仅用于开发**：生产部署请使用 [docker-compose.prod.yml](docker-compose.prod.yml) 与 [.env.prod.example](.env.prod.example)，开启 `EDURAGE_AUTH_REQUIRED=true`、非占位 JWT 密钥与域名 HTTPS（详见 [docs/deployment-prod.md](docs/deployment-prod.md)）。
 - **依赖第三方云 API**：默认使用 DeepSeek + DashScope，课件片段与问题会发送到对应服务，不支持离线推理；VLM 图表理解还需要额外的视觉模型 Key。
-- **异步导入非持久队列**：使用进程内 `BackgroundTasks`，重启可能中断任务；限流与并发控制仅对单进程生效，建议只跑一个 API worker。
-- **引用粒度有限**：到页 / 幻灯片 / 章节；OCR 仅处理扫描版 PDF 页面；前端未容器化。
+- **单机轻量扩展边界**：限流器、并发槽位与课程域 BM25 LRU 为单进程内存实现，适合 2C2G 单节点生产；若需多副本横向扩展，需将限流与稀疏索引外置。
+- **引用粒度有限**：到页 / 幻灯片 / 章节；OCR 仅处理扫描版 PDF 页面（单文档上限 `EDURAGE_OCR_MAX_PAGES` 页）。
 - **VLM 图表理解有限**：仅对图片占比高、文本少的 PDF 页面触发，且只覆盖位图图片区域；用矢量路径绘制的流程图/树/坐标图（真实中文课件里很常见）目前不会被发现，计划见 [docs/ed-04-ingest.md](docs/ed-04-ingest.md) 的矢量图章节；每页重复的模板小图/装饰条会在渲染前被过滤；描述受模型 400 token 输出上限约束（密集图可能被截断）；PPTX/DOCX 图表尚未支持；figure 块作为原子描述可超过 `chunk_size`。
-- **真实语料上混合检索尚未证明优于纯向量**：见上方评测与 [docs/ed-04-evaluation.md](docs/ed-04-evaluation.md)；调参与重排策略仍在迭代。
-- **单轮问答**：没有会话、多轮上下文与长期记忆子系统；`query_history` 只用于展示与评测，不参与检索或生成。
-- **规划项未实现**：矢量图形与布局模型识图、知识图谱、Agent 工具链、Cross-Encoder 重排、多轮会话与长期记忆等。
+- **追问能力为轻量最近 2 轮改写**：`recent_turns` 仅用于检索前的独立问题改写，不包含跨会话长期记忆系统。
+- **规划项未实现**：矢量图形与布局模型识图、知识图谱、Agent 工具链等。
 
 ## 文档
 
+- [docs/deployment-prod.md](docs/deployment-prod.md) — 2C2G 东京 VPS 生产部署、预构建镜像发布与每日 Qdrant 保活指南
 - [docs/development.md](docs/development.md) — 本地开发、Docker 流程、流式/基准/评测命令、常见问题
 - [docs/ed-04-api.md](docs/ed-04-api.md) — API 契约、SSE 流式协议与限制
 - [docs/ed-04-ingest.md](docs/ed-04-ingest.md) — 解析、分块、OCR、VLM 图表与元数据

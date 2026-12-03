@@ -52,7 +52,7 @@ from tests.fixtures.courseware_golden import (
     gold_page_keys,
 )
 
-MODES = ("baseline", "hybrid")
+MODES = ("baseline", "hybrid", "hybrid_rerank")
 
 
 def evaluate(
@@ -100,7 +100,7 @@ def evaluate(
 
 
 def build_retrievers() -> dict[str, Any]:
-    """Build the vector-only (baseline) and hybrid retrievers for the live stack."""
+    """Build the vector-only (baseline), hybrid, and hybrid+rerank retrievers."""
 
     settings = get_settings()
     client = get_qdrant_client(settings)
@@ -111,7 +111,8 @@ def build_retrievers() -> dict[str, Any]:
     )
     return {
         "baseline": vector_retriever,
-        "hybrid": build_hybrid_retriever(vector_retriever, settings),
+        "hybrid": build_hybrid_retriever(vector_retriever, settings, use_reranker=False),
+        "hybrid_rerank": build_hybrid_retriever(vector_retriever, settings, use_reranker=True),
     }
 
 
@@ -165,9 +166,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=(*MODES, "both"),
+        choices=(*MODES, "both", "all"),
         default="both",
-        help="retriever variants to evaluate (default: both)",
+        help="retriever variants to evaluate (both=baseline vs hybrid_rerank, all=all modes)",
     )
     parser.add_argument(
         "--limit",
@@ -184,7 +185,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    modes = MODES if args.mode == "both" else (args.mode,)
+    if args.mode == "both":
+        modes: tuple[str, ...] = ("baseline", "hybrid_rerank")
+    elif args.mode == "all":
+        modes = MODES
+    else:
+        modes = (args.mode,)
     artifact = run(modes, limit=args.limit, top_k=args.top_k)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(

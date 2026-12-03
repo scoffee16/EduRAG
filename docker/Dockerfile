@@ -16,8 +16,8 @@ RUN apt-get update \
 
 RUN groupadd --system edurage \
     && useradd --system --gid edurage --create-home --home-dir /home/edurage --shell /usr/sbin/nologin edurage \
-    && mkdir -p /home/edurage/.cache/edurage/vlm \
-    && chown -R edurage:edurage /home/edurage/.cache
+    && mkdir -p /home/edurage/.cache/edurage/vlm /data/storage \
+    && chown -R edurage:edurage /home/edurage/.cache /data/storage
 
 COPY pyproject.toml /app/pyproject.toml
 
@@ -31,6 +31,7 @@ RUN python -c "import pathlib, tomllib; project = tomllib.loads(pathlib.Path('/a
 
 COPY --chown=edurage:edurage src/ /app/src/
 COPY --chown=edurage:edurage configs/ /app/configs/
+COPY --chown=edurage:edurage scripts/ /app/scripts/
 
 USER edurage
 

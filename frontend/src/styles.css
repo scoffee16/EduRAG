@@ -2325,3 +2325,85 @@ pre {
     gap: 2px;
   }
 }
+
+/* ------------------------------------------------------------------ 3 秒体验示例卡片 */
+
+.showcase-strip {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--gray-200);
+  border-radius: var(--radius-sm);
+  background: var(--gray-50);
+}
+
+.showcase-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--color-primary-strong);
+  font-size: var(--font-xs);
+  font-weight: 600;
+}
+
+.showcase-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.showcase-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--gray-200);
+  border-radius: var(--radius-sm);
+  background: #fff;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.showcase-card:hover:not(:disabled) {
+  border-color: var(--color-primary);
+  box-shadow: var(--shadow-sm);
+}
+
+.showcase-card:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.showcase-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--color-primary-soft);
+  color: var(--color-primary-strong);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.showcase-title {
+  color: var(--gray-900);
+  font-size: var(--font-xs);
+  font-weight: 600;
+}
+
+.showcase-question {
+  color: var(--gray-500);
+  font-size: 11px;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+@media (max-width: 768px) {
+  .showcase-cards {
+    grid-template-columns: 1fr;
+  }
+}

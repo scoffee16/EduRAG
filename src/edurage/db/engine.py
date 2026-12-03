@@ -15,7 +15,8 @@ def get_engine(dsn: str | None = None) -> Engine:
     """Return a cached SQLAlchemy engine."""
 
     dsn = dsn or get_settings().postgres_dsn
-    return create_engine(dsn, pool_pre_ping=True)
+    connect_args = {"connect_timeout": 3} if dsn.startswith("postgresql") else {}
+    return create_engine(dsn, pool_pre_ping=True, connect_args=connect_args)
 
 
 def get_session_factory(settings: Settings | None = None) -> sessionmaker[Session]:

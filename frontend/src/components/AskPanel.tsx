@@ -1,6 +1,6 @@
 import type { FormEvent } from 'react'
-import { ArrowRight, LoaderCircle, MessageSquare } from 'lucide-react'
-import type { QueryResponse } from '../api'
+import { ArrowRight, LoaderCircle, MessageSquare, Sparkles } from 'lucide-react'
+import type { QueryResponse, ShowcasePrompt } from '../api'
 import { formatDurationMs } from '../format'
 import { resolveKnowledgeSources, SOURCE_CLASSES, SOURCE_LABELS } from '../sources'
 import AnswerMarkdown from './AnswerMarkdown'
@@ -19,6 +19,8 @@ interface AskPanelProps {
   queryState: 'idle' | 'loading' | 'success' | 'error'
   queryError: { message: string; requestId?: string }
   answer: QueryResponse | null
+  showcasePrompts?: ShowcasePrompt[]
+  onSelectShowcasePrompt?: (prompt: ShowcasePrompt) => void
   onSubmit: (event: FormEvent<HTMLFormElement>) => void
 }
 
@@ -55,6 +57,8 @@ export default function AskPanel({
   queryState,
   queryError,
   answer,
+  showcasePrompts = [],
+  onSelectShowcasePrompt,
   onSubmit,
 }: AskPanelProps) {
   const loading = queryState === 'loading'
@@ -95,6 +99,30 @@ export default function AskPanel({
       <p className="scope-help" data-testid="scope-help">
         {scopeHelp}
       </p>
+
+      {showcasePrompts.length > 0 && (
+        <div className="showcase-strip" data-testid="showcase-prompts">
+          <div className="showcase-head">
+            <Sparkles size={14} aria-hidden="true" />
+            <span>3 秒体验 · 一键提问示例</span>
+          </div>
+          <div className="showcase-cards">
+            {showcasePrompts.map((item) => (
+              <button
+                key={`${item.tag}-${item.title}`}
+                type="button"
+                className="showcase-card"
+                disabled={!courseCode.trim() || loading}
+                onClick={() => onSelectShowcasePrompt?.(item)}
+              >
+                <span className="showcase-tag">{item.tag}</span>
+                <strong className="showcase-title">{item.title}</strong>
+                <span className="showcase-question">{item.question}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <form onSubmit={onSubmit} className="ask-form">
         <label className="question-box">

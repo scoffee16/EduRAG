@@ -4,7 +4,15 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
+from edurage.api.deps import get_daily_budget_repository
+from edurage.api.v1.endpoints import courses as courses_endpoints
+from edurage.db.budget import SqlAlchemyDailyBudgetRepository
+from edurage.db.migrations import ensure_schema
+from edurage.db.models import Base
 from edurage.main import create_app
 
 
@@ -12,7 +20,22 @@ from edurage.main import create_app
 def client() -> Iterator[TestClient]:
     """Provide a TestClient for a freshly created EduRAG application."""
 
-    with TestClient(create_app()) as test_client:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+    Base.metadata.create_all(engine)
+    ensure_schema(engine)
+    sqlite_sf = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
+
+    app = create_app()
+    app.dependency_overrides[courses_endpoints.get_session_factory] = lambda: sqlite_sf
+    app.dependency_overrides[get_daily_budget_repository] = (
+        lambda: SqlAlchemyDailyBudgetRepository(sqlite_sf)
+    )
+    with TestClient(app) as test_client:
         yield test_client
 
 

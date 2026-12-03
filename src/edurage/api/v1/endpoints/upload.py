@@ -21,15 +21,24 @@ from fastapi import (
     status,
 )
 
-from edurage.api.deps import get_app_settings, get_indexer
+from edurage.api.auth import AuthenticatedUser, require_admin
+from edurage.api.deps import (
+    get_app_settings,
+    get_indexer,
+    get_ingest_job_repository,
+    get_storage_backend,
+)
 from edurage.api.errors import APIError
 from edurage.api.schemas import UploadAcceptedResponse
 from edurage.core.config import Settings
 from edurage.core.logging import get_logger
+from edurage.db.jobs import SqlAlchemyIngestJobRepository
 from edurage.ingest.indexer import IngestIndexer
+from edurage.storage.base import StorageBackend
 
 router = APIRouter()
 DEFAULT_COURSE_CODE = "CS-COMP-ORG"
+HARD_MAX_UPLOAD_MB = 20
 DOCX_CONTENT_TYPE = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 )
@@ -86,6 +95,9 @@ async def upload_document(
     course_code: Annotated[str, Form()] = DEFAULT_COURSE_CODE,
     settings: Annotated[Settings, Depends(get_app_settings)] = None,
     indexer: Annotated[IngestIndexer, Depends(get_indexer)] = None,
+    storage: Annotated[StorageBackend, Depends(get_storage_backend)] = None,
+    job_repo: Annotated[SqlAlchemyIngestJobRepository, Depends(get_ingest_job_repository)] = None,
+    _admin: Annotated[AuthenticatedUser | None, Depends(require_admin)] = None,
 ) -> UploadAcceptedResponse:
     started = time.perf_counter()
     if not settings.allow_cloud_upload:
@@ -108,11 +120,16 @@ async def upload_document(
     if file.content_type != expected_content_type:
         raise APIError(400, "mime_mismatch", "The file type does not match its filename")
 
-    max_bytes = settings.upload_max_mb * 1024 * 1024
+    effective_max_mb = min(max(1, int(settings.upload_max_mb)), HARD_MAX_UPLOAD_MB)
+    max_bytes = effective_max_mb * 1024 * 1024
     contents = await file.read(max_bytes + 1)
     if len(contents) > max_bytes:
-        raise APIError(413, "upload_too_large", "Uploaded file is too large",
-                       headers={"Retry-After": "0"})
+        raise APIError(
+            413,
+            "upload_too_large",
+            "Uploaded file is too large",
+            headers={"Retry-After": "0"},
+        )
     if not contents or not _matches_magic(suffix, contents):
         raise APIError(400, "invalid_upload", "The uploaded file is empty or invalid")
 
@@ -132,14 +149,33 @@ async def upload_document(
         temporary_path.unlink(missing_ok=True)
         raise APIError(422, "ingest_failed", "The document could not be processed") from exc
 
-    background_tasks.add_task(
-        _process_upload,
-        indexer,
-        temporary_path,
-        normalized_course_code,
-        filename,
-        document_id,
-    )
+    if settings.ingest_queue_enabled and storage is not None and job_repo is not None:
+        temporary_path.unlink(missing_ok=True)
+        storage_path = f"{normalized_course_code}/{document_id}/{filename}"
+        try:
+            await asyncio.to_thread(storage.put, storage_path, contents, expected_content_type)
+            await asyncio.to_thread(
+                job_repo.enqueue,
+                document_id=document_id,
+                course_code=normalized_course_code,
+                filename=filename,
+                file_type=suffix[1:],
+                storage_path=storage_path,
+            )
+        except Exception as exc:
+            logger.exception("failed to enqueue ingest job for document %s", document_id)
+            raise APIError(
+                500, "ingest_enqueue_failed", "Failed to enqueue document for processing"
+            ) from exc
+    else:
+        background_tasks.add_task(
+            _process_upload,
+            indexer,
+            temporary_path,
+            normalized_course_code,
+            filename,
+            document_id,
+        )
     logger.info(
         "upload accepted",
         extra={

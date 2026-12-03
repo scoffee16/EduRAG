@@ -1,0 +1,26 @@
+# Caddy reverse proxy for EduRAG production deployment.
+# Set EDURAGE_SITE_DOMAIN (e.g. demo.example.com) in .env.prod to enable
+# automatic Let's Encrypt HTTPS; defaults to :80 only for local validation.
+{$EDURAGE_SITE_DOMAIN::80} {
+	encode zstd gzip
+
+	# Proxy backend API & SSE streams with explicit buffering disabled and
+	# client IP headers overwritten from the direct peer address.
+	handle /api/v1/* {
+		reverse_proxy api:8000 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# Serve prebuilt Vite static bundle (with local KaTeX fonts/CSS bundled).
+	handle {
+		root * /srv
+		@immutable_assets path /assets/*
+		header @immutable_assets Cache-Control "public, max-age=31536000, immutable"
+		try_files {path} /index.html
+		file_server
+	}
+}
